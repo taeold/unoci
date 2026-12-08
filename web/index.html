@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+    <title>unoci — Boot any OCI image in unkernel</title>
+    <meta
+      name="description"
+      content="unoci.dev converts public linux/arm64 OCI images on demand into bootable unkernel distros, cached at the edge."
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://unoci.dev/" />
+    <meta property="og:title" content="unoci — Boot any OCI image in unkernel" />
+    <meta
+      property="og:description"
+      content="unoci.dev converts public linux/arm64 OCI images on demand into bootable unkernel distros, cached at the edge."
+    />
+    <meta property="og:image" content="https://unoci.dev/og.png" />
+    <meta property="og:image:width" content="2400" />
+    <meta property="og:image:height" content="1260" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="unoci — Boot any OCI image in unkernel" />
+    <meta
+      name="twitter:description"
+      content="unoci.dev converts public linux/arm64 OCI images on demand into bootable unkernel distros, cached at the edge."
+    />
+    <meta name="twitter:image" content="https://unoci.dev/og.png" />
+    <meta name="theme-color" content="#0e0f10" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#f5f4f0" media="(prefers-color-scheme: light)" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230e0f10'/%3E%3Cpath d='M7 11.5v10a4 4 0 0 0 4 4h10a4 4 0 0 0 4-4v-10' fill='none' stroke='%23e5e5e2' stroke-width='2.6' stroke-linecap='round'/%3E%3Crect x='11.5' y='5.5' width='9' height='9' rx='1.8' fill='%2322c55e'/%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600;700&display=swap"
+    />
+    <script src="/theme.js"></script>
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="/">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M3 5.5v6a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2v-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          <rect x="5.75" y="2.25" width="4.5" height="4.5" rx="0.9" fill="#22c55e" />
+        </svg>
+        unoci
+      </a>
+      <nav>
+        <a href="https://github.com/taeold/unoci" target="_blank" rel="noopener">github</a>
+        <button id="btn-theme" type="button" aria-label="Toggle theme">
+          <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+        </button>
+      </nav>
+    </header>
+
+    <main>
+      <h1>Boot any OCI image in unkernel.</h1>
+      <p class="lead">
+        <code>unoci.dev</code> converts public <code>linux/arm64</code> OCI images on demand into bootable <code>unkernel</code> distros, cached at the edge.
+      </p>
+
+      <div class="code-box">
+        <div class="code-bar">
+          <div class="code-tabs" role="tablist">
+            <button id="tab-js" type="button" role="tab" aria-selected="true" aria-controls="panel-js" class="active">js</button>
+            <button id="tab-cli" type="button" role="tab" aria-selected="false" aria-controls="panel-cli">cli</button>
+          </div>
+          <button id="btn-copy" type="button">copy</button>
+        </div>
+        <div class="code-panels">
+          <pre id="panel-js" role="tabpanel" aria-labelledby="tab-js"><code id="snippet-js"><span class="tok-kw">import</span> { createKernel } <span class="tok-kw">from</span> <span class="tok-str">"unkernel"</span>;
+
+<span class="tok-kw">const</span> vm = <span class="tok-kw">await</span> <span class="tok-fn">createKernel</span>({
+  <span class="tok-cm">// format: https://unoci.dev/v0/&lt;registry&gt;/&lt;image&gt;:&lt;tag&gt;</span>
+  <span class="tok-prop">distro</span>: <span class="tok-str">"https://unoci.dev/v0/docker.io/python:3.15-alpine"</span>,
+});</code></pre>
+          <pre id="panel-cli" role="tabpanel" aria-labelledby="tab-cli" class="is-hidden" aria-hidden="true"><code id="snippet-cli"><span class="tok-cm"># requires Node 24+</span>
+<span class="tok-fn">npx</span> unkernel@latest --distro <span class="tok-str">https://unoci.dev/v0/docker.io/python:3.15-alpine</span></code></pre>
+        </div>
+      </div>
+
+      <form id="pull-form" class="pull-row">
+        <div class="combo-wrap" id="combo-wrap">
+          <input
+            id="image-input"
+            type="text"
+            value="docker.io/python:3.15-alpine"
+            placeholder="docker.io/python:3.15-alpine or ghcr.io/owner/repo:v1"
+            spellcheck="false"
+            autocomplete="off"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded="false"
+            aria-controls="combo-menu"
+          />
+          <button id="btn-combo" type="button" class="combo-toggle" aria-label="Show image suggestions" tabindex="-1">▾</button>
+          <div id="combo-menu" class="combo-menu" role="listbox" hidden></div>
+        </div>
+        <button id="btn-pull" type="submit">▸ boot</button>
+      </form>
+
+      <section class="frame">
+        <div class="bar">
+          <div class="bar-left">
+            <span class="dot" id="status-dot"></span>
+            <span id="status-text">ready</span>
+          </div>
+          <div class="bar-actions">
+            <span id="range-meta">0 / 0 MiB</span>
+            <button id="btn-reboot" type="button">reboot</button>
+          </div>
+        </div>
+
+        <div id="term-wrap" class="term-wrap"></div>
+      </section>
+
+      <section class="doc-section">
+        <h2>Add your image</h2>
+        <ol class="steps">
+          <li>
+            Push a public <code>linux/arm64</code> image with a versioned tag to an OCI registry, e.g. <code>ghcr.io</code>:
+            <code class="cmd-block">docker buildx build --platform linux/arm64 --push -t ghcr.io/&lt;owner&gt;/&lt;repo&gt;:v1 .</code>
+          </li>
+          <li>
+            Add the image (e.g. <code>ghcr.io/&lt;owner&gt;/&lt;repo&gt;</code>) to <a href="https://github.com/taeold/unoci/blob/main/allowlist.json" target="_blank" rel="noopener"><code>allowlist.json</code></a>.
+          </li>
+          <li>
+            Pass <code class="url-code">unoci.dev/v0/ghcr.io/&lt;owner&gt;/&lt;repo&gt;:v1</code> as the <code>distro</code> option in <code>createKernel({ distro })</code>. Pin a version tag or <code>@sha256:...</code> digest instead of <code>:latest</code> for faster cache hits.
+          </li>
+        </ol>
+      </section>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

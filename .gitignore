@@ -1,0 +1,12 @@
+target/
+node_modules/
+web/dist/
+web/.cache/
+.impeccable/
+.wrangler/
+.cloudflare/
+data/
+.DS_Store
+*.log
+.env
+.env.*
