@@ -1,0 +1,14 @@
+target/
+node_modules/
+web/dist/
+web/.cache/
+.impeccable/
+.wrangler/
+.cloudflare/
+data/
+.DS_Store
+*.log
+*.tgz
+cli/README.md
+.env
+.env.*

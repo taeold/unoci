@@ -1,0 +1,13 @@
+node_modules
+web/node_modules
+worker/node_modules
+web/dist
+target
+data
+.git
+.wrangler
+.cloudflare
+.env
+.env.*
+.dev.vars
+*.log

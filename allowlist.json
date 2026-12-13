@@ -1,0 +1,18 @@
+{
+  "$comment": "Individual OCI image allowlist for unoci.dev (exact repository matches only, no wildcards). Official Docker Hub library/* arm64 images are served via mirror.gcr.io.",
+  "allowDockerHubMirror": true,
+  "allowedImages": [
+    "docker.io/duckdb/duckdb",
+    "docker.io/oven/bun",
+    "ghcr.io/astral-sh/uv",
+    "ghcr.io/taeold/arcade",
+    "ghcr.io/taeold/love2d",
+    "ghcr.io/taeold/neovim",
+    "ghcr.io/taeold/nixos",
+    "ghcr.io/taeold/pygame",
+    "ghcr.io/taeold/unpygame",
+    "gcr.io/distroless/static-debian12"
+  ],
+  "blockedImages": [],
+  "blockedDigests": []
+}

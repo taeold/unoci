@@ -1,0 +1,36 @@
+{
+  "name": "@unoci/cli",
+  "version": "0.1.2",
+  "description": "Docker-compatible CLI to run linux/arm64 OCI containers and docker-compose stacks in userspace WebAssembly.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/taeold/unoci.git",
+    "directory": "cli"
+  },
+  "homepage": "https://unoci.dev",
+  "bin": {
+    "unoci": "bin/unoci.mjs"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "wasm/unoci.wasm",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.20.0"
+  },
+  "scripts": {
+    "prepack": "cp ../worker/src/unoci.wasm ./wasm/unoci.wasm && cp ../README.md ./README.md",
+    "test": "bun test --timeout 60000 test/"
+  },
+  "dependencies": {
+    "unkernel": "0.3.0-261211-8c60aa6",
+    "yaml": "^2.7.0"
+  }
+}

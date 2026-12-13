@@ -1,0 +1,46 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+        working-directory: cli
+      - run: cargo test --locked
+      - run: |
+          rustup target add wasm32-unknown-unknown
+          cargo build --release --locked --target wasm32-unknown-unknown
+          cmp cli/wasm/unoci.wasm worker/src/unoci.wasm
+      - run: sudo apt-get update && sudo apt-get install -y erofs-utils
+      - run: bun tests/verify-erofs.mjs --host-only
+      - run: bun tests/security.mjs
+      - run: bun test cli/test/reliability.test.mjs cli/test/cli-args.test.mjs cli/test/compose-spec.test.mjs cli/test/docker-cli.test.mjs
+
+  integration:
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: bun install --frozen-lockfile
+        working-directory: cli
+      - run: node --test cli/test/cli-args.test.mjs cli/test/reliability.test.mjs cli/test/compose-spec.test.mjs cli/test/docker-cli.test.mjs
+      - run: bun test --timeout 90000 cli/test/
+      - run: node --test tests/docker-parity.mjs
+      - run: node cli/bin/unoci.mjs run --pull=never alpine:3.21 echo ok

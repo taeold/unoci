@@ -1,0 +1,15 @@
+[package]
+name = "unoci"
+version = "0.1.0"
+edition = "2021"
+description = "Streaming single-pass OCI tar-to-EROFS compiler for Cloudflare Workers (Wasm) and unkernel"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
