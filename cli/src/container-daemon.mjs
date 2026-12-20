@@ -2,13 +2,14 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { Container, loadDockerEnvFiles } from "./container.mjs";
+import { Container, classifySpawnExitCode, loadDockerEnvFiles } from "./container.mjs";
 import { formatStatus, printTable } from "./fmt.mjs";
 import { getCacheDir } from "./image.mjs";
 import { cacheKey, writeMetadata } from "./image-cache.mjs";
 import { ipcRequest, isPidAlive, readJsonBody } from "./ipc.mjs";
+import { createInterface } from "node:readline";
 
 const root = () => path.join(getCacheDir(), "containers");
 const socket = dir => path.join(dir, "ctl.sock");
@@ -77,6 +78,7 @@ export async function startManaged(image, opts) {
   let ctr, server, finished;
   let resolveWait;
   const waitDone = new Promise(resolve => { resolveWait = resolve; });
+  const attachSubs = new Set();
   let writer;
   const stop = async (timeout = 10) => {
     if (ctr?.exitCode == null && ctr?._proc) {
@@ -90,17 +92,41 @@ export async function startManaged(image, opts) {
 
   try {
     writeMetadata(state(dir), info);
+    const stdoutLog = log("stdout", opts.onStdout);
+    const stderrLog = log("stderr", opts.onStderr);
+    const broadcast = (stream, buf) => {
+      if (attachSubs.size === 0) return;
+      const data = Buffer.from(buf).toString("base64");
+      for (const fn of attachSubs) fn(stream, data);
+    };
     ctr = await Container.run(image, {
       ...opts, waitForPorts: false,
-      onStdout: log("stdout", opts.onStdout),
-      onStderr: log("stderr", opts.onStderr),
+      onStdout: (buf, text) => { stdoutLog(buf, text); broadcast("stdout", buf); },
+      onStderr: (buf, text) => { stderrLog(buf, text); broadcast("stderr", buf); },
     });
-    if (opts.interactive && ctr._proc.stdin) writer = ctr._proc.stdin.getWriter();
+    if (opts.interactive && (ctr._proc?.stdin || opts.tty)) {
+      writer = { write: chunk => ctr.writeStdin(chunk), close: () => ctr.closeStdin() };
+    }
     server = http.createServer(async (req, res) => {
       const send = (code, body) => {
         res.writeHead(code, { "content-type": "application/json", connection: "close" });
         res.end(JSON.stringify(body));
       };
+      if (req.method === "POST" && req.url === "/exec-stream") {
+        return serveExecStream(req, res, (spec) => {
+          if (spec.id !== id) {
+            const err = new Error("No such container");
+            err.status = 404;
+            throw err;
+          }
+          return ctr;
+        });
+      }
+      if (req.method === "POST" && req.url === "/exec-resize") {
+        const body = await readJsonBody(req).catch(() => ({}));
+        resizeExecSession(body.token, body.cols, body.rows);
+        return send(200, {});
+      }
       try {
         const body = await readJsonBody(req);
         if (req.method !== "POST" || body.id !== id) return send(404, { error: "No such container" });
@@ -121,6 +147,38 @@ export async function startManaged(image, opts) {
         if (req.url === "/wait") {
           const exitCode = await waitDone;
           return send(200, { exitCode });
+        }
+        if (req.url === "/attach") {
+          if (body.stdin && !opts.interactive) {
+            return send(400, { error: `Container ${name} was not started with -i; stdin is unavailable` });
+          }
+          if (ctr?.exitCode != null) {
+            return send(409, { error: `Container ${name} is not running` });
+          }
+          return serveAttach(res, {
+            tty: !!opts.tty,
+            register: (onData) => {
+              attachSubs.add(onData);
+              return () => attachSubs.delete(onData);
+            },
+            exitPromise: waitDone,
+          });
+        }
+        if (req.url === "/resize") {
+          // Forward a terminal resize (SIGWINCH on the client) to the guest PTY.
+          // Only valid for main processes started with -t; ignored otherwise.
+          if (ctr?._launch?.opts?.tty && ctr._proc && validSize(body.cols, body.rows)) {
+            ctr._proc.resize(body.cols, body.rows);
+          }
+          return send(200, {});
+        }
+        if (req.url === "/input") {
+          if (!writer) {
+            return send(400, { error: `Container ${name} was not started with -i; stdin is unavailable` });
+          }
+          if (body.data === null) await Promise.resolve(writer.close()).catch(() => {});
+          else if (body.data !== undefined) await Promise.resolve(writer.write(Buffer.from(body.data, "base64"))).catch(() => {});
+          return send(200, {});
         }
         if (req.url === "/exec") {
           try {
@@ -181,7 +239,9 @@ export async function startManaged(image, opts) {
       fs.rmSync(socket(dir), { force: true });
     }
   })();
-  return { id, finished, stop, writer };
+  // `dir` lets a foreground caller reach this container's socket again
+  // (e.g. to forward terminal resizes while a managed `run -it` waits).
+  return { id, finished, stop, writer, dir };
 }
 
 // Send configuration through a private pipe, not argv. Acknowledge only
@@ -273,6 +333,557 @@ async function request(row, endpoint, body) {
   const res = await ipcRequest(socket(row.dir), "POST", endpoint, { ...body, id: row.id }, 0);
   if (res.status !== 200) throw new Error(res.body.error);
   return res.body;
+}
+
+// A terminal size is only usable when both dimensions are plausible numbers.
+// The IPC socket is local-only, but a zero or negative size would still make
+// the guest PTY misbehave, so every resize entry point goes through this check.
+function validSize(cols, rows) {
+  return Number.isInteger(cols) && Number.isInteger(rows) && cols > 0 && rows > 0;
+}
+
+// Serves one attach subscription as NDJSON frames: {stdout}/{stderr} with
+// base64 payloads while running, then a final {exitCode} frame.
+// `register(onData)` subscribes to the container output and returns an
+// unsubscribe function; `exitPromise` resolves with the main-process exit
+// code (a rejection simply closes the stream, matching the old behaviour).
+// Shared by the container daemon and the compose daemon, whose attach
+// endpoints differ only in these two callbacks.
+//
+// Backpressure: res.write() returning false means the client (usually a
+// terminal) is slower than the guest produces output. Frames then wait in a
+// short queue until 'drain'. If a client never reads, the queue cap closes
+// the connection instead of letting daemon memory grow without bound; a
+// healthy attach never reaches the cap.
+export function serveAttach(res, { tty, register, exitPromise }) {
+  res.writeHead(200, {
+    "content-type": "application/x-ndjson",
+    "cache-control": "no-cache",
+    "connection": "keep-alive",
+  });
+  let closed = false;
+  let blocked = false;
+  let unsubscribe = () => {};
+  const pending = [];
+  const cleanup = () => {
+    if (closed) return;
+    closed = true;
+    unsubscribe();
+    if (!res.writableEnded) {
+      try { res.end(); } catch {}
+    }
+  };
+  const flushPending = () => {
+    blocked = false;
+    while (pending.length && !closed) {
+      const line = pending.shift();
+      let accepted;
+      try { accepted = res.write(line); } catch { cleanup(); return; }
+      if (!accepted) {
+        blocked = true;
+        res.once("drain", flushPending);
+        return;
+      }
+    }
+  };
+  const frame = (obj) => {
+    if (closed || res.writableEnded) return;
+    const line = JSON.stringify(obj) + "\n";
+    if (blocked || pending.length) {
+      pending.push(line);
+      if (pending.length > 1024) {
+        // The client is not reading. Disconnect this attach rather than
+        // buffering its output in the daemon without bound.
+        try { res.write(JSON.stringify({ error: "attach client too slow; disconnected" }) + "\n"); } catch {}
+        cleanup();
+      }
+      return;
+    }
+    let accepted;
+    try { accepted = res.write(line); } catch { cleanup(); return; }
+    if (!accepted) {
+      blocked = true;
+      res.once("drain", flushPending);
+    }
+  };
+  const onData = (stream, data) => frame({ [stream]: data });
+  unsubscribe = register(onData);
+  // Send the first frame immediately. Without any output the response
+  // headers might not reach the client until the guest prints something
+  // (the same reason exec-stream sends {started:true} right away).
+  frame({ attached: true, tty: !!tty });
+  res.on("close", cleanup);
+  Promise.resolve(exitPromise).then(
+    (exitCode) => { frame({ exitCode }); cleanup(); },
+    () => cleanup(),
+  );
+}
+
+// Live PTY sessions of running exec-stream calls, keyed by the token the
+// client generated for the call. The client posts /exec-resize with that
+// token when its terminal window changes size (SIGWINCH), and the daemon
+// forwards the new size to the guest PTY here.
+const execSessions = new Map();
+
+export function resizeExecSession(token, cols, rows) {
+  const proc = execSessions.get(token);
+  if (!proc || !validSize(cols, rows)) return false;
+  try { proc.resize(cols, rows); return true; } catch { return false; }
+}
+
+// Reads the exec-stream request prefix: an 8-byte big-endian length followed
+// by that many bytes of JSON spec; stdin bytes follow after it. The spec
+// travels in the body, not the URL, because it carries the full merged
+// environment and Node caps request headers at about 16 KB -- large
+// --env-file values failed there with HTTP 431 while buffered exec worked.
+// A length prefix delimits the spec inside a binary stream without guessing
+// where the JSON ends, and the size cap rejects absurd specs before any
+// allocation or spawn happens. Returns the spec plus stdin bytes that were
+// already read past it (they must be replayed as the first stdin chunk).
+const MAX_EXEC_SPEC_BYTES = 1024 * 1024;
+
+async function readExecSpec(req) {
+  let buffered = Buffer.alloc(0);
+  const need = async (count) => {
+    while (buffered.length < count) {
+      const chunk = await new Promise((resolve, reject) => {
+        const onData = (c) => { done(); resolve(c); };
+        const onEnd = () => { done(); resolve(null); };
+        const onError = (err) => { done(); reject(err); };
+        const done = () => {
+          req.off("data", onData);
+          req.off("end", onEnd);
+          req.off("error", onError);
+        };
+        req.on("data", onData);
+        req.on("end", onEnd);
+        req.on("error", onError);
+      });
+      if (chunk === null) {
+        throw new Error("exec-stream request ended before the spec was complete");
+      }
+      buffered = Buffer.concat([buffered, chunk]);
+    }
+  };
+  await need(8);
+  const specLen = Number(buffered.readBigUInt64BE(0));
+  if (specLen > MAX_EXEC_SPEC_BYTES) {
+    const err = new Error("exec spec is too large");
+    err.status = 413;
+    throw err;
+  }
+  await need(8 + specLen);
+  const spec = JSON.parse(buffered.subarray(8, 8 + specLen).toString("utf8"));
+  return { spec, rest: buffered.subarray(8 + specLen) };
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { "content-type": "application/json", connection: "close" });
+  res.end(JSON.stringify(body));
+}
+
+// Runs one exec-stream call: reads the spec prefix (see readExecSpec), asks
+// resolveContainer(spec) for the target container (it throws an error with a
+// .status for unknown or stopped targets), spawns the command -- on a PTY
+// when spec.tty is set -- and streams stdin/stdout/stderr as NDJSON frames
+// until the command exits. Used identically by both daemons.
+export async function serveExecStream(req, res, resolveContainer) {
+  let parsed;
+  try {
+    parsed = await readExecSpec(req);
+  } catch (err) {
+    return sendJson(res, err.status ?? 400, { error: err.message });
+  }
+  const { spec, rest } = parsed;
+  let ctr;
+  try {
+    ctr = resolveContainer(spec);
+  } catch (err) {
+    return sendJson(res, err.status ?? 404, { error: err.message });
+  }
+  req.setTimeout(0);
+  res.setTimeout(0);
+  res.writeHead(200, {
+    "content-type": "application/x-ndjson",
+    "cache-control": "no-cache",
+    "connection": "keep-alive",
+  });
+  // frame() honours backpressure: when the client is slower than the guest,
+  // writing pauses until 'drain' instead of buffering in this process.
+  const frame = async (obj) => {
+    if (res.writableEnded) return;
+    try {
+      if (!res.write(JSON.stringify(obj) + "\n")) {
+        await new Promise((resolve) => res.once("drain", resolve));
+      }
+    } catch {}
+  };
+  let proc;
+  try {
+    const cmd = Array.isArray(spec.cmd) ? spec.cmd : [];
+    if (!cmd.length) throw new Error("exec requires a command");
+    proc = await ctr.spawn(cmd[0], cmd.slice(1), {
+      pty: Boolean(spec.tty),
+      user: spec.user ?? ctr.user,
+      cwd: spec.cwd ?? ctr.workdir,
+      env: spec.env || {},
+      cols: spec.cols,
+      rows: spec.rows,
+    });
+  } catch (err) {
+    const code = typeof err.exitCode === "number" ? err.exitCode : classifySpawnExitCode(err);
+    await frame({ error: err.message, ...(code !== null ? { exitCode: code } : {}) });
+    if (!res.writableEnded) res.end();
+    return;
+  }
+  const pty = Boolean(spec.tty);
+  if (spec.token) execSessions.set(spec.token, proc);
+  // The {started} frame goes out only now, after the spawn: exec-stream
+  // clients wait for it before forwarding stdin. Bytes written to a PTY
+  // whose guest side is not open yet are silently dropped, so stdin must
+  // not flow before the session exists -- that race swallowed the first
+  // input chunk of every interactive exec.
+  void frame({ started: true });
+  let stdinClosed = false;
+  let stdinWriter;
+  let stdinChain = Promise.resolve();
+  const queueStdin = (fn) => {
+    stdinChain = stdinChain.then(fn).catch(() => {});
+  };
+  const writeStdinBytes = (chunk) => {
+    if (pty) queueStdin(() => proc.write(chunk));
+    else queueStdin(() => {
+      if (!stdinWriter) stdinWriter = proc.stdin.getWriter();
+      return stdinWriter.write(chunk);
+    });
+  };
+  // Bytes already read past the spec belong to stdin and come first.
+  if (rest.length) writeStdinBytes(rest);
+  req.on("data", writeStdinBytes);
+  req.on("end", () => {
+    if (stdinClosed) return;
+    stdinClosed = true;
+    if (pty) {
+      // A PTY has no EOF signal; Ctrl-D (\u0004) is the conventional EOF key
+      // a shell reads as end-of-input. Only send it when the client asked
+      // for interactive stdin: with -t alone the client ends the request
+      // immediately, and an unconditional Ctrl-D would kill the shell the
+      // user is about to type into.
+      if (spec.interactive) queueStdin(() => proc.write("\u0004"));
+    } else queueStdin(() => { if (!stdinWriter) stdinWriter = proc.stdin.getWriter(); return stdinWriter.close(); });
+  });
+  let done = false;
+  const stopStream = () => {
+    if (done) return;
+    try { proc.kill("SIGHUP"); } catch {}
+  };
+  req.on("aborted", stopStream);
+  res.on("close", () => { if (!done) stopStream(); });
+  const drain = async (stream, field) => {
+    if (!stream) return;
+    const reader = stream.getReader();
+    try {
+      for (;;) {
+        const { value, done: end } = await reader.read();
+        if (end) break;
+        if (value?.length) await frame({ [field]: Buffer.from(value).toString("base64") });
+      }
+    } catch {}
+  };
+  try {
+    await Promise.all([
+      drain(pty ? proc.output : proc.stdout, "stdout"),
+      drain(pty ? null : proc.stderr, "stderr"),
+    ]);
+    const end = await proc.ended;
+    const sig = end?.type === "signal" && typeof end.signal === "number" ? 128 + end.signal : null;
+    const exitCode = proc.exitCode ?? end?.exitCode ?? end?.code ?? sig ?? 0;
+    done = true;
+    await frame({ exitCode });
+  } catch (err) {
+    done = true;
+    await frame({ error: err.message });
+  } finally {
+    if (spec.token) execSessions.delete(spec.token);
+  }
+  if (!res.writableEnded) res.end();
+}
+
+// Watches a raw-mode stdin byte stream for the detach key sequence
+// Ctrl-P (0x10) followed by Ctrl-Q (0x11) -- the gesture Docker uses to
+// leave an attached terminal without disturbing the container. While
+// filtering, a Ctrl-P is held back until the next byte shows whether it
+// was the start of the chord or input the guest should see; held-back
+// bytes are prepended to the output of the next call. Returns
+// { detach:false, rest } with the bytes to forward, or { detach:true,
+// rest } once the chord completes (rest holds bytes typed before it).
+// Stateful across chunks because a terminal may deliver the two keys in
+// separate reads.
+export function createDetachKeyFilter() {
+  let heldCtrlP = false;
+  return (chunk) => {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const out = [];
+    for (const byte of bytes) {
+      if (heldCtrlP) {
+        heldCtrlP = false;
+        if (byte === 0x11) return { detach: true, rest: Buffer.from(out) };
+        out.push(0x10);
+      }
+      if (byte === 0x10) heldCtrlP = true;
+      else out.push(byte);
+    }
+    return { detach: false, rest: Buffer.from(out) };
+  };
+}
+
+export async function streamExec(socketPath, specObj, { interactive = false, tty = false } = {}) {
+  // The spec goes into the request body behind an 8-byte length prefix (see
+  // readExecSpec in this file): it carries the full merged environment,
+  // which easily exceeds Node's ~16 KB request-header limit when a large
+  // --env-file is used. The token identifies this call for /exec-resize.
+  const token = randomUUID();
+  const size = tty && process.stdout.isTTY && process.stdout.columns > 0 && process.stdout.rows > 0
+    ? { cols: process.stdout.columns, rows: process.stdout.rows }
+    : {};
+  const specJson = Buffer.from(JSON.stringify({
+    ...specObj, tty: !!tty, interactive: !!interactive, token, ...size,
+  }), "utf8");
+  const prefix = Buffer.alloc(8);
+  prefix.writeBigUInt64BE(BigInt(specJson.length), 0);
+  let req;
+  const response = await new Promise((resolve, reject) => {
+    req = http.request({
+      socketPath, method: "POST", path: "/exec-stream", agent: false,
+    }, resolve);
+    req.on("error", reject);
+    // Send headers now and write the spec prefix immediately: the daemon
+    // reads the spec from the body before it can answer, so waiting for
+    // the response first would deadlock the stream (daemon waits for the
+    // spec, client waits for the response). The stdin pump below starts
+    // forwarding only after this point, keeping the byte order intact.
+    req.flushHeaders();
+    req.write(prefix);
+    req.write(specJson);
+  });
+  if (response.statusCode !== 200) {
+    const chunks = [];
+    for await (const chunk of response) chunks.push(Buffer.from(chunk));
+    let message = `exec failed (${response.statusCode})`;
+    try { message = JSON.parse(Buffer.concat(chunks).toString("utf8")).error || message; } catch {}
+    throw new Error(message);
+  }
+  const lines = createInterface({ input: response, crlfDelay: Infinity });
+  let interrupted = 0;
+  // Closing the readline interface is essential: without it the
+  // `for await (const line of lines)` below never settles after the socket
+  // is destroyed, and Node exits with code 13 (unsettled top-level await)
+  // instead of the intended 130/143 reported via `interrupted`. Destroying
+  // stdin ends the forwarding loop in the same way -- the process is on
+  // its way out anyway, so nothing else in it needs stdin any more.
+  const onSignal = (code) => { interrupted = code; lines.close(); req.destroy(); response.destroy(); process.stdin.destroy(); };
+  const onSigint = () => onSignal(130);
+  const onSigterm = () => onSignal(143);
+  // Ctrl-P Ctrl-Q in raw mode detaches this client (exit 0) without
+  // forwarding the keys to the guest. The daemon ends the exec command
+  // when the connection closes, as on any other client disconnect; an
+  // attach client detaches the same way but leaves the container running.
+  let detached = false;
+  const detachNow = () => {
+    detached = true;
+    lines.close();
+    req.destroy();
+    response.destroy();
+    process.stdin.destroy();
+  };
+  // Forward terminal resizes to the guest PTY. The daemon remembers this
+  // call by `token` (see serveExecStream) until the command exits.
+  const onResize = () => {
+    const cols = process.stdout.columns;
+    const rows = process.stdout.rows;
+    if (cols > 0 && rows > 0) {
+      ipcRequest(socketPath, "POST", "/exec-resize", { token, cols, rows }, 0).catch(() => {});
+    }
+  };
+  const raw = tty && process.stdin.isTTY;
+  // The daemon sends {started:true} once the guest process runs (see
+  // serveExecStream). stdin forwarding waits for it: input written before
+  // the guest PTY is open would be dropped by the guest.
+  let signalStarted;
+  const startedPromise = new Promise((resolve) => { signalStarted = resolve; });
+  try {
+    if (raw) process.stdin.setRawMode(true);
+    if (tty && process.stdin.isTTY) process.on("SIGWINCH", onResize);
+    if (interactive || tty) {
+      process.stdin.resume();
+      // In raw mode Ctrl-C arrives as a byte for the guest, so the detach
+      // chord is recognized here; piped stdin keeps its bytes untouched.
+      const detachFilter = raw ? createDetachKeyFilter() : null;
+      (async () => {
+        await startedPromise;
+        for await (const chunk of process.stdin) {
+          if (detachFilter) {
+            const filtered = detachFilter(chunk);
+            // Forward whatever preceded the chord (if anything), then
+            // leave without sending the chord itself to the guest.
+            if (filtered.rest.length && !req.write(filtered.rest)) {
+              await new Promise((resolve) => req.once("drain", resolve));
+            }
+            if (filtered.detach) { detachNow(); return; }
+          } else if (!req.write(chunk)) {
+            await new Promise((resolve) => req.once("drain", resolve));
+          }
+        }
+        req.end();
+      })().catch(() => {});
+      process.once("SIGINT", onSigint);
+      process.once("SIGTERM", onSigterm);
+    } else {
+      req.end();
+    }
+    for await (const line of lines) {
+      if (!line) continue;
+      const frame = JSON.parse(line);
+      if (frame.started) { signalStarted(); continue; }
+      if (frame.error) {
+        const err = new Error(frame.error);
+        if (typeof frame.exitCode === "number") err.exitCode = frame.exitCode;
+        throw err;
+      }
+      if (frame.stdout) process.stdout.write(Buffer.from(frame.stdout, "base64"));
+      if (frame.stderr) process.stderr.write(Buffer.from(frame.stderr, "base64"));
+      if (frame.exitCode !== undefined) {
+        process.exitCode = frame.exitCode;
+        return;
+      }
+    }
+    if (interrupted) process.exitCode = interrupted;
+    else if (detached) process.exitCode = 0;
+  } catch (err) {
+    if (interrupted) process.exitCode = interrupted;
+    else if (detached) process.exitCode = 0;
+    else throw err;
+  } finally {
+    // Release the stdin pump in case the command failed before starting,
+    // so it can observe the destroyed stdin below and end.
+    signalStarted();
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+    process.off("SIGWINCH", onResize);
+    if (raw) process.stdin.setRawMode(false);
+    if (interactive || tty) {
+      process.stdin.pause();
+      // Destroying stdin ends the pump's pending read on the TTY. Pausing
+      // alone leaves that read queued, which keeps the event loop -- and
+      // this process -- alive after the guest has exited; the host shell
+      // then only gets its prompt back after the next keystroke. The
+      // command is over either way, so nothing needs stdin any more.
+      process.stdin.destroy();
+    }
+    lines.close();
+    req.destroy();
+  }
+}
+
+export async function attachStream(socketPath, target, { interactive = false, tty = false } = {}) {
+  let req;
+  const response = await new Promise((resolve, reject) => {
+    req = http.request({
+      socketPath, method: "POST", path: "/attach", agent: false,
+    }, resolve);
+    req.on("error", reject);
+    req.end(JSON.stringify({ ...target, stdin: !!interactive, tty: !!tty }));
+  });
+  if (response.statusCode !== 200) {
+    const chunks = [];
+    for await (const chunk of response) chunks.push(Buffer.from(chunk));
+    let message = `attach failed (${response.statusCode})`;
+    try { message = JSON.parse(Buffer.concat(chunks).toString("utf8")).error || message; } catch {}
+    throw new Error(message);
+  }
+  const lines = createInterface({ input: response, crlfDelay: Infinity });
+  const sendInput = data => ipcRequest(socketPath, "POST", "/input", { ...target, data }, 0);
+  let interrupted = 0;
+  // See streamExec: closing the readline interface lets the frame loop end
+  // cleanly after a signal, so the process exits with 130/143 as intended;
+  // destroying stdin ends the forwarding loop the same way.
+  const onSignal = code => { interrupted = code; lines.close(); req.destroy(); response.destroy(); process.stdin.destroy(); };
+  const onSigint = () => onSignal(130);
+  const onSigterm = () => onSignal(143);
+  // Ctrl-P Ctrl-Q in raw mode: unsubscribe and exit 0. The container's
+  // main process keeps running -- that is the point of detaching (see
+  // streamExec for the chord handling itself).
+  let detached = false;
+  const detachNow = () => {
+    detached = true;
+    lines.close();
+    req.destroy();
+    response.destroy();
+    process.stdin.destroy();
+  };
+  // Forward terminal resizes to the guest PTY of the main process.
+  const onResize = () => {
+    const cols = process.stdout.columns;
+    const rows = process.stdout.rows;
+    if (cols > 0 && rows > 0) {
+      ipcRequest(socketPath, "POST", "/resize", { ...target, cols, rows }, 0).catch(() => {});
+    }
+  };
+  const raw = !!tty && process.stdin.isTTY;
+  try {
+    if (tty && process.stdin.isTTY) process.on("SIGWINCH", onResize);
+    if (interactive) {
+      if (raw) process.stdin.setRawMode(true);
+      process.stdin.resume();
+      const detachFilter = raw ? createDetachKeyFilter() : null;
+      (async () => {
+        for await (const chunk of process.stdin) {
+          if (detachFilter) {
+            const filtered = detachFilter(chunk);
+            if (filtered.rest.length) await sendInput(filtered.rest.toString("base64"));
+            if (filtered.detach) { detachNow(); return; }
+          } else {
+            await sendInput(chunk.toString("base64"));
+          }
+        }
+        // On detach the main process must not see an EOF: it keeps running.
+        if (!detached) await sendInput(null);
+      })().catch(() => {});
+      process.once("SIGINT", onSigint);
+      process.once("SIGTERM", onSigterm);
+    }
+    for await (const line of lines) {
+      if (!line) continue;
+      const frame = JSON.parse(line);
+      if (frame.error) {
+        const err = new Error(frame.error);
+        if (typeof frame.exitCode === "number") err.exitCode = frame.exitCode;
+        throw err;
+      }
+      if (frame.stdout) process.stdout.write(Buffer.from(frame.stdout, "base64"));
+      if (frame.stderr) process.stderr.write(Buffer.from(frame.stderr, "base64"));
+      if (frame.exitCode !== undefined) {
+        process.exitCode = frame.exitCode;
+        return;
+      }
+    }
+    if (interrupted) process.exitCode = interrupted;
+    else if (detached) process.exitCode = 0;
+  } finally {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+    process.off("SIGWINCH", onResize);
+    if (interactive) {
+      if (raw) process.stdin.setRawMode(false);
+      process.stdin.pause();
+      // Destroying stdin ends the pump's pending TTY read; pausing alone
+      // would keep this process alive after the guest exits (see the
+      // matching comment in streamExec).
+      process.stdin.destroy();
+    }
+    lines.close();
+    req.destroy();
+  }
 }
 
 function portBindingsFor(row) {
@@ -438,12 +1049,6 @@ function shellQuote(s) {
   return `'${String(s).replace(/'/g, "'\\''")}'`;
 }
 
-async function readStdinBuffer() {
-  const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(Buffer.from(chunk));
-  return Buffer.concat(chunks);
-}
-
 function splitCpEndpoint(arg) {
   const idx = arg.indexOf(":");
   if (idx <= 0) return null;
@@ -601,14 +1206,27 @@ export async function lifecycle(parsed) {
     }
     return;
   }
+  if (parsed.command === "attach") {
+    const row = lookup(parsed.name);
+    if (row.status !== "running") throw new Error(`Container ${row.name} is not running`);
+    await attachStream(socket(row.dir), { id: row.id }, {
+      interactive: parsed.interactive, tty: parsed.tty,
+    });
+    return;
+  }
   if (parsed.command === "exec") {
     const row = lookup(parsed.name);
     if (row.status !== "running") throw new Error(`Container ${row.name} is not running`);
     const env = { ...loadDockerEnvFiles(parsed.envFiles), ...parsed.env };
-    const stdinB64 = parsed.interactive && !process.stdin.isTTY
-      ? (await readStdinBuffer()).toString("base64")
-      : undefined;
-    const result = await request(row, "/exec", { ...parsed, env, stdinB64 });
+    if (parsed.interactive || parsed.tty) {
+      // Only -i forwards stdin. With -t alone the client shows PTY output
+      // but sends no input, exactly like `run -t` and like Docker exec.
+      await streamExec(socket(row.dir), {
+        id: row.id, cmd: parsed.cmd, user: parsed.user, cwd: parsed.cwd, env,
+      }, { interactive: parsed.interactive, tty: parsed.tty });
+      return;
+    }
+    const result = await request(row, "/exec", { ...parsed, env });
     if (result.stdout) process.stdout.write(result.stdout);
     if (result.stderr) process.stderr.write(result.stderr);
     process.exitCode = result.exitCode ?? 0;

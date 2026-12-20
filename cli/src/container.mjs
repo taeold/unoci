@@ -452,7 +452,46 @@ export class Container {
       user: opts.user ?? "root",
       cwd: opts.cwd,
       env: { ...this._env, ...(opts.env || {}) },
+      // Initial PTY size, reported by the client terminal. Undefined keeps
+      // the guest default (80x24); the size can change later via resize().
+      cols: opts.cols,
+      rows: opts.rows,
     });
+  }
+
+  async writeStdin(chunk) {
+    const proc = this._proc;
+    if (!proc) return;
+    if (this._launch?.opts?.tty) {
+      // The guest PTY accepts one write at a time, so stdin chunks are
+      // queued on _stdinChain to keep their order. The chain itself must
+      // never stay rejected: after a failed write (e.g. the guest exited)
+      // a rejected chain would silently skip every later chunk, because
+      // .then() on a rejected promise never runs the callback. The error
+      // is dropped here on purpose -- callers already treat a failed stdin
+      // write as best-effort (the container is gone either way).
+      this._stdinChain = (this._stdinChain ?? Promise.resolve())
+        .then(() => proc.write(chunk))
+        .catch(() => {});
+      return this._stdinChain;
+    }
+    if (!this._stdinWriter) this._stdinWriter = proc.stdin.getWriter();
+    return this._stdinWriter.write(chunk);
+  }
+
+  async closeStdin() {
+    const proc = this._proc;
+    if (!proc) return;
+    if (this._launch?.opts?.tty) {
+      // A PTY has no EOF signal. Ctrl-D (\u0004) is the key a shell reads as
+      // end-of-input, so it stands in for closing stdin on a terminal.
+      this._stdinChain = (this._stdinChain ?? Promise.resolve())
+        .then(() => proc.write("\u0004"))
+        .catch(() => {});
+      return this._stdinChain;
+    }
+    if (!this._stdinWriter) this._stdinWriter = proc.stdin.getWriter();
+    return this._stdinWriter.close().catch(() => {});
   }
 
   async wait() {
@@ -498,6 +537,9 @@ export class Container {
         user: resolvedUser,
         cwd: workdir,
         env,
+        // Initial PTY size from the client terminal (see spawn()).
+        cols: opts.cols,
+        rows: opts.rows,
       });
     } catch (err) {
       const code = classifySpawnExitCode(err);
@@ -532,9 +574,10 @@ export class Container {
       })();
     };
 
+    const pty = Boolean(opts.tty);
     this._drainPromise = Promise.all([
-      pipeStream(proc.stdout, opts.onStdout),
-      pipeStream(proc.stderr, opts.onStderr),
+      pipeStream(pty ? proc.output : proc.stdout, opts.onStdout),
+      pipeStream(pty ? null : proc.stderr, opts.onStderr),
     ]);
 
     const waitForPorts = opts.waitForPorts ?? (portSpecs.length > 0 && !opts.tty);

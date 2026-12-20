@@ -30,6 +30,7 @@ const subcommands = {
     ...runOptions, "no-deps": flag(), "service-ports": flag("P"), "no-TTY": flag("T"),
   },
   exec: { ...processOptions, interactive: flag("i"), tty: flag("t"), "no-tty": flag("T") },
+  attach: { interactive: flag("i"), tty: flag("t") },
   logs: { follow: flag("f") },
   down: { volumes: flag("v") },
   ps: { all: flag("a"), quiet: flag("q"), services: flag(), format: value() },
@@ -126,6 +127,7 @@ function parseRun(args, hostEnv) {
 const lifecycle = {
   ps: { all: flag("a"), quiet: flag("q") },
   exec: { ...processOptions, interactive: flag("i"), tty: flag("t") },
+  attach: { interactive: flag("i"), tty: flag("t") },
   logs: { follow: flag("f"), tail: value("n") },
   stop: { timeout: value("t") },
   kill: { signal: value("s") },
@@ -156,6 +158,10 @@ function parseLifecycle(command, args, hostEnv) {
       interactive: !!v.interactive, tty: !!v.tty,
       envFiles: v["env-file"] ?? [], env: environment(v.env, hostEnv),
     };
+  }
+  if (command === "attach") {
+    if (cmd.length) throw new UsageError("Usage: unoci attach [-it] <container>");
+    return { command, name, interactive: !!v.interactive, tty: !!v.tty };
   }
   if (command === "kill") {
     return { command, names: rest, signal: v.signal || "SIGKILL" };
@@ -220,9 +226,14 @@ function parseCompose(args, hostEnv) {
       if (!service || !cmd.length) throw new UsageError("Usage: unoci compose exec [options] <service> <cmd...>");
       return {
         ...result, service, cmd, user: v.user, cwd: v.workdir,
-        interactive: !!v.interactive || !!v["no-tty"],
+        interactive: !!v.interactive || !!v["no-tty"], tty: !!v.tty,
         envFiles: v["env-file"] ?? [], env: environment(v.env, hostEnv),
       };
+    }
+    case "attach": {
+      const [service] = rest;
+      if (!service || rest.length !== 1) throw new UsageError("Usage: unoci compose attach [-it] <service>");
+      return { ...result, service, interactive: !!v.interactive, tty: !!v.tty };
     }
     case "ps": {
       const format = v.format || "table";

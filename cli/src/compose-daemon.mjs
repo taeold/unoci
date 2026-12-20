@@ -3,12 +3,27 @@ import http from "node:http";
 import { ipcRequest, isPidAlive, readJsonBody } from "./ipc.mjs";
 export { ipcRequest, isPidAlive };
 import path from "node:path";
-import { startManaged } from "./container-daemon.mjs";
+import { resizeExecSession, serveAttach, serveExecStream, startManaged } from "./container-daemon.mjs";
 import { ComposeStack } from "./compose.mjs";
 import { getCacheDir } from "./image.mjs";
 
 function safeProject(name) {
   return String(name).replace(/[^a-zA-Z0-9._-]/g, "_");
+}
+
+// Finds a service container by name. An unknown name is a different problem
+// than a stopped service, and the error must say which one happened --
+// stack.get() lumps both into "not running", which misleads diagnostics
+// (a typo'd service name looked like a crashed container). The thrown error
+// carries .status so HTTP handlers can answer 404 vs 409 correctly.
+function lookupService(stack, name) {
+  const ctr = stack.services.get(name);
+  if (!ctr) {
+    const err = new Error(`Unknown service "${name}"`);
+    err.status = 404;
+    throw err;
+  }
+  return ctr;
 }
 
 export function getProjectDir(projectName, cacheDir) {
@@ -51,6 +66,7 @@ export async function runComposeDaemon(opts) {
   writeState({ state: "starting", file: opts.file || null });
 
   const logStreams = new Map();
+  const attachSubs = new Map();
   const appendLog = (svcName, chunk) => {
     let stream = logStreams.get(svcName);
     if (!stream) {
@@ -58,6 +74,12 @@ export async function runComposeDaemon(opts) {
       logStreams.set(svcName, stream);
     }
     stream.write(chunk);
+  };
+  const broadcast = (svcName, streamName, buf) => {
+    const subs = attachSubs.get(svcName);
+    if (!subs?.size) return;
+    const data = Buffer.from(buf).toString("base64");
+    for (const fn of subs) fn(streamName, data);
   };
 
   let stack = null;
@@ -88,8 +110,8 @@ export async function runComposeDaemon(opts) {
     const startup = {
       ...opts,
       onLog: (m) => appendLog("_compose", `${m}\n`),
-      onServiceStdout: (name, buf) => appendLog(name, buf),
-      onServiceStderr: (name, buf) => appendLog(name, buf),
+      onServiceStdout: (name, buf) => { appendLog(name, buf); broadcast(name, "stdout", buf); },
+      onServiceStderr: (name, buf) => { appendLog(name, buf); broadcast(name, "stderr", buf); },
     };
     stack = await ComposeStack.up(startup);
 
@@ -98,6 +120,22 @@ export async function runComposeDaemon(opts) {
         res.writeHead(code, { "content-type": "application/json" });
         res.end(JSON.stringify(obj));
       };
+      if (req.method === "POST" && req.url === "/exec-stream") {
+        return serveExecStream(req, res, (spec) => {
+          const ctr = lookupService(stack, spec.service);
+          if (ctr.exitCode != null) {
+            const err = new Error(`Service "${spec.service}" is not running`);
+            err.status = 409;
+            throw err;
+          }
+          return ctr;
+        });
+      }
+      if (req.method === "POST" && req.url === "/exec-resize") {
+        const body = await readJsonBody(req).catch(() => ({}));
+        resizeExecSession(body.token, body.cols, body.rows);
+        return send(200, {});
+      }
       try {
         if (req.method === "GET" && req.url === "/status") {
           send(200, { pid: process.pid, ...stack.status() });
@@ -109,11 +147,59 @@ export async function runComposeDaemon(opts) {
           return send(200, stack.status());
         }
         if (req.method === "POST" && req.url === "/input") {
-          const { id, data } = await readJsonBody(req);
-          const writer = runs.get(id)?.writer;
+          const body = await readJsonBody(req);
+          if (body.service) {
+            let ctr;
+            try { ctr = lookupService(stack, body.service); } catch (err) { return send(err.status ?? 404, { error: err.message }); }
+            if (body.data === null) await ctr.closeStdin().catch(() => {});
+            else if (body.data !== undefined) await ctr.writeStdin(Buffer.from(body.data, "base64")).catch(() => {});
+            return send(200, {});
+          }
+          const writer = runs.get(body.id)?.writer;
           if (writer) {
-            if (data === null) await writer.close();
-            else await writer.write(Buffer.from(data, "base64"));
+            if (body.data === null) await writer.close();
+            else await writer.write(Buffer.from(body.data, "base64"));
+          }
+          return send(200, {});
+        }
+        if (req.method === "POST" && req.url === "/attach") {
+          const body = await readJsonBody(req);
+          let ctr;
+          try { ctr = lookupService(stack, body.service); } catch (err) { return send(err.status ?? 404, { error: err.message }); }
+          if (ctr.exitCode != null) return send(409, { error: `Service "${body.service}" is not running` });
+          // The main process ending is observed through its PTY session;
+          // a rejection there just closes the stream (previous behaviour).
+          const proc = ctr._proc;
+          const exitPromise = proc?.ended
+            ? proc.ended.then(end => {
+                const sig = end?.type === "signal" && typeof end.signal === "number" ? 128 + end.signal : null;
+                return ctr.exitCode ?? end?.exitCode ?? end?.code ?? sig ?? 0;
+              })
+            : Promise.reject(new Error("service has no running process"));
+          return serveAttach(res, {
+            tty: Boolean(ctr._launch?.opts?.tty),
+            register: (onData) => {
+              let subs = attachSubs.get(body.service);
+              if (!subs) attachSubs.set(body.service, subs = new Set());
+              subs.add(onData);
+              return () => {
+                subs.delete(onData);
+                if (!subs.size) attachSubs.delete(body.service);
+              };
+            },
+            exitPromise,
+          });
+        }
+        if (req.method === "POST" && req.url === "/resize") {
+          const body = await readJsonBody(req);
+          let ctr;
+          try { ctr = lookupService(stack, body.service); } catch (err) { return send(err.status ?? 404, { error: err.message }); }
+          // Forward a terminal resize to the service's main-process PTY.
+          // Only services started with a TTY have one; ignored otherwise.
+          if (ctr._launch?.opts?.tty && ctr._proc
+              && Number.isInteger(body.cols) && Number.isInteger(body.rows)
+              && body.cols > 0 && body.rows > 0) {
+            ctr._proc.resize(body.cols, body.rows);
           }
           return send(200, {});
         }

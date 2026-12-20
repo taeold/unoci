@@ -12,7 +12,7 @@ import {
   parseDockerEnvFile,
   parseMountSpec,
 } from "../src/container.mjs";
-import { renderGoTemplate } from "../src/container-daemon.mjs";
+import { createDetachKeyFilter, renderGoTemplate } from "../src/container-daemon.mjs";
 import { imageDir, listImages, removeImage, validatePlatform, writeMetadata } from "../src/image-cache.mjs";
 
 const CLI_BIN = fileURLToPath(new URL("../bin/unoci.mjs", import.meta.url));
@@ -63,12 +63,22 @@ describe("Docker CLI parity (flags, exit codes, templates, images)", () => {
     });
     const ex = parseCli(["exec", "-i", "web", "cat"]);
     assert.equal(ex.interactive, true);
+    assert.deepEqual(parseCli(["attach", "-it", "web"]), {
+      command: "attach", name: "web", interactive: true, tty: true,
+    });
+    assert.throws(() => parseCli(["attach", "web", "extra"]), UsageError);
     const cps = parseCli(["compose", "ps", "--format", "json", "--services", "-q", "-a", "db"]);
     assert.equal(cps.format, "json");
     assert.equal(cps.servicesOnly, true);
     assert.equal(cps.quiet, true);
     assert.equal(cps.all, true);
     assert.deepEqual(cps.services, ["db"]);
+    const composeAttach = parseCli(["compose", "attach", "-it", "web"]);
+    assert.equal(composeAttach.sub, "attach");
+    assert.equal(composeAttach.service, "web");
+    assert.equal(composeAttach.interactive, true);
+    assert.equal(composeAttach.tty, true);
+    assert.equal(parseCli(["compose", "exec", "-it", "web", "sh"]).tty, true);
     assert.equal(parseCli(["compose", "stop", "-t", "5", "db"]).timeout, 5);
     assert.equal(parseCli(["compose", "kill", "-s", "KILL", "db"]).signal, "KILL");
     assert.equal(parseCli(["compose", "restart", "-t", "3", "db"]).timeout, 3);
@@ -110,6 +120,33 @@ describe("Docker CLI parity (flags, exit codes, templates, images)", () => {
     assert.equal(classifySpawnExitCode(new Error("kwtty: exec /etc/passwd: Permission denied")), 126);
     assert.equal(classifySpawnExitCode(new Error("kwtty: exec /bin/x: Exec format error")), 126);
     assert.equal(classifySpawnExitCode(new Error("other error")), null);
+  });
+
+  it("recognizes the Ctrl-P Ctrl-Q detach chord and passes other bytes through", () => {
+    // Ordinary input is forwarded unchanged.
+    const plain = createDetachKeyFilter();
+    assert.deepEqual(plain(Buffer.from("ls -la\n")), { detach: false, rest: Buffer.from("ls -la\n") });
+
+    // The chord in one chunk detaches; bytes before it are forwarded.
+    const chord = createDetachKeyFilter();
+    assert.deepEqual(chord(Buffer.from([0x61, 0x10, 0x11, 0x62])), { detach: true, rest: Buffer.from([0x61]) });
+
+    // The chord split across chunks (one key per read) still detaches.
+    const split = createDetachKeyFilter();
+    assert.deepEqual(split(Buffer.from([0x10])), { detach: false, rest: Buffer.alloc(0) });
+    assert.equal(split(Buffer.from([0x11])).detach, true);
+
+    // A lone Ctrl-P followed by another byte is input, not a chord: the
+    // held-back Ctrl-P is prepended to the next chunk's output.
+    const lone = createDetachKeyFilter();
+    assert.deepEqual(lone(Buffer.from([0x10])), { detach: false, rest: Buffer.alloc(0) });
+    assert.deepEqual(lone(Buffer.from([0x61])), { detach: false, rest: Buffer.from([0x10, 0x61]) });
+
+    // Ctrl-P Ctrl-P Ctrl-Q: the first Ctrl-P is input, the pair detaches.
+    const twice = createDetachKeyFilter();
+    const hit = twice(Buffer.from([0x10, 0x10, 0x11]));
+    assert.equal(hit.detach, true);
+    assert.deepEqual(hit.rest, Buffer.from([0x10]));
   });
 
   it("renders Docker inspect Go-template expressions", () => {
