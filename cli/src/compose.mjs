@@ -654,7 +654,7 @@ export class ComposeStack {
     const isRunning = name => this.services.has(name) && this.services.get(name).exitCode == null;
     if (!services?.length || !services.every(isRunning)) {
       if (!this._network && opts.network !== false) {
-        this._network = new ComposeNetwork();
+        this._network = new ComposeNetwork(opts.dns);
         for (const [name, ctr] of this.services) this._network.attach(name, () => ctr);
       }
       const added = await ComposeStack.up({
@@ -673,7 +673,7 @@ export class ComposeStack {
   async oneOffNetwork(dependencies, opts) {
     if (dependencies.length) await this.ensureServices(dependencies, opts);
     if (!this._network) {
-      this._network = new ComposeNetwork();
+      this._network = new ComposeNetwork(opts.dns);
       for (const [name, ctr] of this.services) this._network.attach(name, () => this.services.get(name));
     }
     return this._network.createBackend();
@@ -729,12 +729,23 @@ export class ComposeStack {
     const allServiceNames = waves.flat();
     const existing = opts.existing ?? new Map();
 
-    // Enable inter-container service DNS automatically when 2+ services exist or a shared network is provided
+    // A network (eth0, gateway, DNS, outbound connectivity) is enabled
+    // when the user asks for it (--net=host, also bare --net) or when 2+
+    // services exist so service names resolve. A single service without
+    // --net stays network-less, and --net=none (network: false
+    // programmatically) always opts out.
     const enableServiceNet = opts.network !== false &&
-      (opts.network instanceof ComposeNetwork || allServiceNames.length > 1 || Object.keys(servicesObj).length > 1);
+      (opts.network instanceof ComposeNetwork || opts.net === "host" ||
+        allServiceNames.length > 1 || Object.keys(servicesObj).length > 1);
+    // --dns only works through a backend doing the lookups. Fail here,
+    // where the service count is known, instead of silently ignoring the
+    // nameserver in a network-less single-service project.
+    if (opts.dns?.length && !enableServiceNet) {
+      throw new Error("--dns needs a network: pass --net=host or use 2+ services");
+    }
     const composeNet = opts.network instanceof ComposeNetwork
       ? opts.network
-      : (enableServiceNet ? new ComposeNetwork() : null);
+      : (enableServiceNet ? new ComposeNetwork(opts.dns) : null);
     if (composeNet) {
       for (const name of allServiceNames) {
         const svc = servicesObj[name];

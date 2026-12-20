@@ -1,4 +1,5 @@
 import { directBackend } from "unkernel/node";
+import { createDnsLookup } from "./dns-lookup.mjs";
 
 /**
  * Userspace container-to-container Compose network (zero root, zero iptables).
@@ -12,10 +13,13 @@ import { directBackend } from "unkernel/node";
  *   - Everything else falls through to directBackend() (normal host DNS/TCP/UDP).
  */
 export class ComposeNetwork {
-  constructor() {
+  // dnsServers (from --dns) replaces the host resolver for names that are
+  // not compose service names; empty keeps the host resolver behaviour.
+  constructor(dnsServers = []) {
     this._nameToIp = new Map();
     this._ipToGetter = new Map();
     this._nextHost = 10;
+    this._dnsLookup = dnsServers.length ? createDnsLookup(dnsServers) : null;
   }
 
   allocate(serviceName, aliases = []) {
@@ -51,7 +55,7 @@ export class ComposeNetwork {
         const clean = String(name).toLowerCase().replace(/\.$/, "");
         const ip = self._nameToIp.get(clean);
         if (ip) return [ip];
-        return inner.lookup(name);
+        return self._dnsLookup ? self._dnsLookup(name) : inner.lookup(name);
       },
 
       async ping(host, timeoutMs) {

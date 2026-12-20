@@ -41,8 +41,8 @@ Usage:
   unoci pull [--platform linux/arm64] <image>
   unoci images [-q] [--no-trunc] [repository]
   unoci rmi [-f] <image...>
-  unoci run [options] <image> [command...]
-  unoci compose [options] up [-d | --wait] [service...]
+  unoci run [options] [--net[=host|none]] [--dns <ip>] <image> [command...]
+  unoci compose [options] [--net=none] [--dns <ip>] up [-d | --wait] [service...]
   unoci compose [options] down [-v]
   unoci compose [options] ps [-q] [--services] [--format json]
   unoci compose [options] stop [-t seconds] [service...]

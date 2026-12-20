@@ -87,6 +87,9 @@ export async function runComposeDaemon(opts) {
   try {
     const startup = {
       ...opts,
+      // --net=none on the CLI becomes network:false for ComposeStack.up;
+      // an explicitly passed ComposeNetwork (programmatic use) survives.
+      network: opts.net === "none" ? false : opts.network,
       onLog: (m) => appendLog("_compose", `${m}\n`),
       onServiceStdout: (name, buf) => appendLog(name, buf),
       onServiceStderr: (name, buf) => appendLog(name, buf),

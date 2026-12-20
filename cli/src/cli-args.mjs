@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { parseArgs } from "node:util";
 import { pullPolicy } from "./image-cache.mjs";
 
@@ -10,7 +11,7 @@ const processOptions = {
   user: value("u"), workdir: value("w"), env: value("e", true), "env-file": value(null, true),
 };
 const runOptions = {
-  interactive: flag("i"), tty: flag("t"),
+  interactive: flag("i"), tty: flag("t"), net: value(), dns: value(null, true),
   ...resources, ...processOptions,
   publish: value("p", true), volume: value("v", true), mount: value(null, true), tmpfs: value(null, true),
   "add-host": value(null, true), hostname: value(), platform: value(),
@@ -19,6 +20,7 @@ const runOptions = {
 };
 const composeOptions = {
   ...resources,
+  net: value(), dns: value(null, true),
   file: value("f", true),
   "env-file": value(null, true),
   "project-name": value("p"),
@@ -100,6 +102,48 @@ function environment(pairs = [], hostEnv) {
   return env;
 }
 
+// Support Docker-style bare "--net" (meaning --net=host): parseArgs string
+// options always demand a value, and the next token is usually the image.
+// Only tokens before the first positional are rewritten, so guest
+// arguments after the image stay untouched. A following "host"/"none" is
+// kept as the value; anything else turns the bare flag into --net=host.
+function normalizeBareNet(args, spec) {
+  const { tokens } = parseArgs({ args, options: { help: flag("h"), ...spec }, strict: false, tokens: true });
+  const firstPos = tokens.find(t => t.kind === "positional");
+  const limit = firstPos ? firstPos.index : args.length;
+  const out = [...args];
+  for (let i = 0; i < limit; i++) {
+    if (out[i] !== "--net") continue;
+    const next = out[i + 1];
+    if (next !== "host" && next !== "none") out[i] = "--net=host";
+  }
+  return out;
+}
+
+// --net selects guest networking: "host" gives the container outbound
+// connectivity through the host (unkernel directBackend), "none" gives it
+// none. Anything else is a typo the user should hear about immediately.
+function netMode(v) {
+  if (v.net !== undefined && v.net !== "host" && v.net !== "none") {
+    throw new UsageError(`Invalid --net "${v.net}". Expected host or none.`);
+  }
+  return v.net;
+}
+
+// --dns takes one or more explicit nameserver IPs (e.g. --dns 1.1.1.1).
+// They replace the host resolver for guest DNS lookups; anything that is
+// not a plain IPv4 address is rejected here instead of failing obscurely
+// inside the guest later.
+function dnsServers(v) {
+  const servers = v.dns ?? [];
+  for (const server of servers) {
+    if (isIP(server) !== 4) {
+      throw new UsageError(`Invalid --dns "${server}". Expected an IPv4 address.`);
+    }
+  }
+  return servers;
+}
+
 function containerOptions(v, cmd, hostEnv) {
   if (v.name !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(v.name)) {
     throw new UsageError("Invalid container name");
@@ -108,7 +152,7 @@ function containerOptions(v, cmd, hostEnv) {
     ...resourcesFor(v), ports: v.publish ?? [], volumes: v.volume ?? [],
     mountSpecs: v.mount ?? [],
     tmpfs: v.tmpfs ?? [], extraHosts: v["add-host"] ?? [],
-    hostname: v.hostname, platform: v.platform,
+    hostname: v.hostname, platform: v.platform, net: netMode(v), dns: dnsServers(v),
     envFiles: v["env-file"] ?? [],
     env: environment(v.env, hostEnv), tty: !!v.tty, interactive: !!v.interactive,
     user: v.user, workdir: v.workdir, entrypoint: v.entrypoint, pull: v.pull,
@@ -117,10 +161,17 @@ function containerOptions(v, cmd, hostEnv) {
 }
 
 function parseRun(args, hostEnv) {
-  const { values, rest: [image, ...cmd] } = optionsFor(args, runOptions, true);
+  const { values, rest: [image, ...cmd] } = optionsFor(normalizeBareNet(args, runOptions), runOptions, true);
   if (values.help) return { command: "help" };
   if (!image) throw new UsageError("Usage: unoci run [options] <image> [command...]");
-  return { command: "run", image, opts: containerOptions(values, cmd, hostEnv) };
+  const opts = containerOptions(values, cmd, hostEnv);
+  // Without --net=host a standalone container has no network and therefore
+  // no DNS lookup to redirect: reject --dns instead of silently ignoring
+  // the nameserver the user explicitly asked for.
+  if (opts.dns.length && opts.net !== "host") {
+    throw new UsageError("--dns needs --net=host: without a network, names are never resolved");
+  }
+  return { command: "run", image, opts };
 }
 
 const lifecycle = {
@@ -179,20 +230,30 @@ function parseLifecycle(command, args, hostEnv) {
 }
 
 function parseCompose(args, hostEnv) {
-  const { values: global, rest: [sub = "up", ...tail] } = optionsFor(args, composeOptions, true);
+  const { values: global, rest: [sub = "up", ...tail] } = optionsFor(normalizeBareNet(args, composeOptions), composeOptions, true);
   if (global.help) return { command: "help" };
   if (sub === "__daemon") return { command: "daemon", payload: JSON.parse(tail[0]) };
   if (!Object.hasOwn(subcommands, sub)) throw new UsageError(`Unknown compose command: ${sub}`);
 
-  const { values: v, rest } = optionsFor(tail, subcommands[sub], sub === "exec" || sub === "run");
+  // The run subcommand has its own option scope (including --net), so bare
+  // --net normalization must run there too, not only on the globals above.
+  const subTail = sub === "run" ? normalizeBareNet(tail, subcommands.run) : tail;
+  const { values: v, rest } = optionsFor(subTail, subcommands[sub], sub === "exec" || sub === "run");
   if (v.help) return { command: "help" };
   const globalOpts = {
     file: global.file?.length ? (global.file.length === 1 ? global.file[0] : global.file) : undefined,
     projectName: global["project-name"],
+    net: netMode(global), dns: dnsServers(global),
     ...(global["env-file"] && { envFiles: global["env-file"] }),
     profiles: global.profile?.length ? global.profile : undefined,
     ...resourcesFor(global), ...resourcesFor(v), pull: v.pull,
   };
+  // --net=none removes the backend that would do DNS lookups, so a --dns
+  // given alongside it could never take effect. Reject the combination
+  // instead of silently ignoring the user's nameserver.
+  if (globalOpts.dns.length && globalOpts.net === "none") {
+    throw new UsageError("--dns has no effect with --net=none: names are never resolved without a network");
+  }
   const result = { command: "compose", sub, globalOpts };
   switch (sub) {
     case "config": {
@@ -252,6 +313,12 @@ function parseCompose(args, hostEnv) {
       if (!service || service.startsWith("-")) throw new UsageError("Usage: unoci compose run [options] SERVICE [COMMAND...]");
       if (v["service-ports"] && v.publish) throw new UsageError("--service-ports and --publish conflict");
       const opts = containerOptions(v, cmd, hostEnv);
+      // One-off containers join the project network created by 'compose up',
+      // whose nameservers come from the global --dns there. A per-run --dns
+      // would be ignored by that backend, so reject it with a pointer.
+      if (opts.dns.length) {
+        throw new UsageError("--dns belongs on 'compose up', not on 'compose run': one-offs use the project network");
+      }
       opts.tty = !v["no-TTY"] && (v.tty || !!process.stdin.isTTY);
       opts.interactive = !opts.detach;
       return { ...result, service, opts, noDeps: !!v["no-deps"], servicePorts: !!v["service-ports"] };

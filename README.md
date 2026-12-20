@@ -38,7 +38,7 @@ npx @unoci/cli compose down -v
 | **Images & volumes** | `pull`, `images`, `rmi`, `volume ls`, `volume rm` |
 | **Compose** | `up` (`-d`, `--wait`), `down` (`-v`), `ps`, `logs`, `exec`, `run`, `restart`, `stop`, `kill`, `port`, `config` |
 | **Compose files** | Parent-directory discovery, `compose.override.yaml`, repeatable `-f` / `--env-file` / `--profile`, YAML merge keys, `.env` interpolation |
-| **Networking** | Fixed & ephemeral host ports (`-p`), `--add-host`, `--hostname`, container-to-container service DNS |
+| **Networking** | Fixed & ephemeral host ports (`-p`), `--add-host`, `--hostname`, container-to-container service DNS, `--net=host\|none`, `--dns <ip>`; compose services get a network with `--net=host` or 2+ services |
 | **Storage** | Live directory bind mounts (`rw` / `:ro`), single-file mounts, persistent named `ext4` volumes, `--mount`, `tmpfs` |
 | **Orchestration** | Parallel startup, `depends_on` (`service_started`, `service_healthy`), `healthcheck` (`CMD` / `CMD-SHELL`) |
 
