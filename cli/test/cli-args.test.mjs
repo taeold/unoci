@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { parseCli } from "../src/cli-args.mjs";
+import { parseCli, UsageError } from "../src/cli-args.mjs";
 
 it("forwards every argument after the image or service verbatim", () => {
   const tail = ["tool", "--help", "-h", "--", "", "two words", "--remote", "-it", "--pull"];
@@ -61,7 +61,31 @@ it("rejects invalid options, values and incomplete commands before starting work
     ["compose", "up", "--pull"], ["compose", "exec", "--typo", "db", "sh"],
     ["compose", "run"], ["run", "--exec", "true", "alpine"], ["compose", "exec", "db"],
     ["compose", "down", "--typo"], ["volume", "rm"], ["pull", "a", "b"],
+    ["run", "--net=bogus", "redis"], ["compose", "--net=bogus", "up"],
+    // --net always needs a value (host or none), like Docker: a bare word
+    // after it is the value and is validated, never the image name.
+    ["run", "--net", "bogus", "redis"], ["run", "--net"],
+    ["compose", "--net", "up"], ["compose", "run", "--net", "app"],
+    // --dns without a network would be silently ignored; reject it instead.
+    ["run", "--dns=1.1.1.1", "redis"], ["run", "--net=none", "--dns=1.1.1.1", "redis"],
+    ["compose", "--net=none", "--dns=1.1.1.1", "up"], ["compose", "run", "--dns=1.1.1.1", "app"],
   ]) assert.throws(() => parseCli(args), args.join(" "));
+});
+
+it("accepts --net=host and --net=none for run and as a compose global", () => {
+  assert.equal(parseCli(["run", "--net=host", "redis"]).opts.net, "host");
+  assert.equal(parseCli(["run", "--net=none", "redis"]).opts.net, "none");
+  assert.equal(parseCli(["compose", "--net=none", "up"]).globalOpts.net, "none");
+  // A separate value token works, like Docker's --net host.
+  assert.equal(parseCli(["run", "--net", "host", "redis"]).opts.net, "host");
+  // An option value that literally reads --net stays a value, not the flag.
+  const named = parseCli(["run", "--hostname=--net", "redis"]);
+  assert.equal(named.opts.hostname, "--net");
+  assert.equal(named.opts.net, undefined);
+  assert.deepEqual(parseCli(["run", "--net=host", "--dns", "1.1.1.1", "--dns=8.8.8.8", "redis"]).opts.dns, ["1.1.1.1", "8.8.8.8"]);
+  assert.deepEqual(parseCli(["compose", "--dns", "1.1.1.1", "up"]).globalOpts.dns, ["1.1.1.1"]);
+  assert.throws(() => parseCli(["run", "--dns", "not-an-ip", "redis"]), UsageError);
+  assert.equal(parseCli(["compose", "run", "--net=host", "app"]).opts.net, "host");
 });
 
 it("supports volume aliases and keeps daemon JSON opaque", () => {

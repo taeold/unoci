@@ -2,7 +2,8 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { createKernel, nodeFs } from "unkernel/node";
+import { createKernel, directBackend, nodeFs } from "unkernel/node";
+import { createDnsLookup } from "./dns-lookup.mjs";
 import { openImage } from "./image.mjs";
 import { validatePlatform } from "./image-cache.mjs";
 import { ensureVolume, getKernelModule, volumeNameValid } from "./volumes.mjs";
@@ -89,6 +90,20 @@ export function parseMountSpec(spec, { baseDir = process.cwd(), volumePrefix = "
     return { type: "volume", name, guest: target, readOnly };
   }
   throw new Error(`Unsupported --mount type "${type}". Expected bind, volume, or tmpfs.`);
+}
+
+// A direct host backend whose DNS lookups go to explicit servers (--dns)
+// instead of the host resolver. Everything else (connect/udp/ping/close)
+// delegates to unkernel's directBackend unchanged.
+function hostBackendWithDns(servers) {
+  const inner = directBackend();
+  return {
+    connect: (addr, ev) => inner.connect(addr, ev),
+    udp: inner.udp ? (addr, ev) => inner.udp(addr, ev) : undefined,
+    ping: inner.ping ? (host, ms) => inner.ping(host, ms) : undefined,
+    lookup: createDnsLookup(servers),
+    close: () => inner.close?.(),
+  };
 }
 
 export function classifySpawnExitCode(err) {
@@ -719,7 +734,12 @@ export class Container {
     // and no custom in-process JS NetBackend (e.g. Compose service DNS).
     const hasCustomNet = Boolean(opts.net && typeof opts.net === "object" && typeof opts.net.connect === "function");
     const canUseWorker = Boolean(handle.erofsPath) && !mountsOpt && !hasCustomNet;
-    const useWorker = opts.worker !== undefined ? Boolean(opts.worker && canUseWorker) : canUseWorker;
+    // A custom DNS resolver needs a backend object carrying our lookup();
+    // backend objects cannot cross into the worker thread, so combining
+    // --net=host with --dns runs the guest on the main thread instead.
+    const customDns = opts.net === "host" && Array.isArray(opts.dns) && opts.dns.length > 0;
+    const useWorker = customDns ? false
+      : (opts.worker !== undefined ? Boolean(opts.worker && canUseWorker) : canUseWorker);
     const kernelMod = useWorker ? undefined : await getKernelModule();
 
     const makeKernelOpts = () => ({
@@ -730,7 +750,15 @@ export class Container {
       memoryMiB,
       cpus,
       worker: useWorker,
-      net: opts.net ?? false,
+      // Network selection: "host" connects the guest through real host
+      // sockets (outbound TCP/UDP/DNS, like Docker's default bridge);
+      // "none", undefined and false mean the guest has no network at all.
+      // Compose passes a ready-made backend object, forwarded unchanged.
+      // Without custom DNS the serializable net spec is used because a
+      // backend object cannot cross into the worker thread (see above).
+      net: opts.net === "host"
+        ? (customDns ? hostBackendWithDns(opts.dns) : { kind: "net", backend: { kind: "direct" } })
+        : (opts.net === "none" || opts.net == null ? false : opts.net),
       log: opts.kernelLog ?? (() => {}),
     });
 

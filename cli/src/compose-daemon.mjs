@@ -87,6 +87,9 @@ export async function runComposeDaemon(opts) {
   try {
     const startup = {
       ...opts,
+      // --net=none on the CLI becomes network:false for ComposeStack.up;
+      // an explicitly passed ComposeNetwork (programmatic use) survives.
+      network: opts.net === "none" ? false : opts.network,
       onLog: (m) => appendLog("_compose", `${m}\n`),
       onServiceStdout: (name, buf) => appendLog(name, buf),
       onServiceStderr: (name, buf) => appendLog(name, buf),
@@ -119,7 +122,22 @@ export async function runComposeDaemon(opts) {
         }
         if (req.method === "POST" && req.url === "/run") {
           const { image, dependencies, opts: config } = await readJsonBody(req);
-          const net = await stack.oneOffNetwork(dependencies, startup);
+          // Explicit per-run --net is honored: none stays network-less
+          // and host gets direct host networking (like `unoci run
+          // --net=host`), both still ensuring dependencies; anything
+          // else joins the one-off network (which ensures dependencies
+          // itself) as before. A project started network-less
+          // (--net=none on up) stays that way for plain runs.
+          let net;
+          if (config.net === "host") {
+            if (dependencies.length) await stack.ensureServices(dependencies, startup);
+            net = "host";
+          } else if ((config.net ?? startup.net) === "none") {
+            if (dependencies.length) await stack.ensureServices(dependencies, startup);
+            net = false;
+          } else {
+            net = await stack.oneOffNetwork(dependencies, startup);
+          }
           res.writeHead(200, { "content-type": "application/x-ndjson" });
           const frame = obj => res.write(JSON.stringify(obj) + "\n");
           const output = key => config.detach ? undefined : buf => frame({ [key]: Buffer.from(buf).toString("base64") });
