@@ -681,7 +681,7 @@ export async function streamExec(socketPath, specObj, { interactive = false, tty
   // instead of the intended 130/143 reported via `interrupted`. Destroying
   // stdin ends the forwarding loop in the same way -- the process is on
   // its way out anyway, so nothing else in it needs stdin any more.
-  const onSignal = (code) => { interrupted = code; lines.close(); req.destroy(); response.destroy(); process.stdin.destroy(); };
+  const onSignal = (code) => { interrupted = code; lines.close(); req.destroy(); response.destroy(); if (interactive) process.stdin.destroy(); };
   const onSigint = () => onSignal(130);
   const onSigterm = () => onSignal(143);
   // Ctrl-P Ctrl-Q in raw mode detaches this client (exit 0) without
@@ -705,7 +705,10 @@ export async function streamExec(socketPath, specObj, { interactive = false, tty
       ipcRequest(socketPath, "POST", "/exec-resize", { token, cols, rows }, 0).catch(() => {});
     }
   };
-  const raw = tty && process.stdin.isTTY;
+  // Raw mode (and with it the detach chord) only makes sense while we
+  // actually forward stdin; with -t alone the terminal stays canonical,
+  // so Ctrl-C reaches this process as SIGINT (handled below).
+  const raw = tty && interactive && process.stdin.isTTY;
   // The daemon sends {started:true} once the guest process runs (see
   // serveExecStream). stdin forwarding waits for it: input written before
   // the guest PTY is open would be dropped by the guest.
@@ -714,7 +717,12 @@ export async function streamExec(socketPath, specObj, { interactive = false, tty
   try {
     if (raw) process.stdin.setRawMode(true);
     if (tty && process.stdin.isTTY) process.on("SIGWINCH", onResize);
-    if (interactive || tty) {
+    // Signal handling is unconditional: even a read-only stream (-t
+    // without -i) must exit 130/143 cleanly on Ctrl-C/SIGTERM instead
+    // of being killed by the default disposition mid-frame.
+    process.once("SIGINT", onSigint);
+    process.once("SIGTERM", onSigterm);
+    if (interactive) {
       process.stdin.resume();
       // In raw mode Ctrl-C arrives as a byte for the guest, so the detach
       // chord is recognized here; piped stdin keeps its bytes untouched.
@@ -736,8 +744,6 @@ export async function streamExec(socketPath, specObj, { interactive = false, tty
         }
         req.end();
       })().catch(() => {});
-      process.once("SIGINT", onSigint);
-      process.once("SIGTERM", onSigterm);
     } else {
       req.end();
     }
@@ -771,7 +777,7 @@ export async function streamExec(socketPath, specObj, { interactive = false, tty
     process.off("SIGTERM", onSigterm);
     process.off("SIGWINCH", onResize);
     if (raw) process.stdin.setRawMode(false);
-    if (interactive || tty) {
+    if (interactive) {
       process.stdin.pause();
       // Destroying stdin ends the pump's pending read on the TTY. Pausing
       // alone leaves that read queued, which keeps the event loop -- and
@@ -807,7 +813,7 @@ export async function attachStream(socketPath, target, { interactive = false, tt
   // See streamExec: closing the readline interface lets the frame loop end
   // cleanly after a signal, so the process exits with 130/143 as intended;
   // destroying stdin ends the forwarding loop the same way.
-  const onSignal = code => { interrupted = code; lines.close(); req.destroy(); response.destroy(); process.stdin.destroy(); };
+  const onSignal = code => { interrupted = code; lines.close(); req.destroy(); response.destroy(); if (interactive) process.stdin.destroy(); };
   const onSigint = () => onSignal(130);
   const onSigterm = () => onSignal(143);
   // Ctrl-P Ctrl-Q in raw mode: unsubscribe and exit 0. The container's
@@ -832,6 +838,10 @@ export async function attachStream(socketPath, target, { interactive = false, tt
   const raw = !!tty && process.stdin.isTTY;
   try {
     if (tty && process.stdin.isTTY) process.on("SIGWINCH", onResize);
+    // Registered outside the interactive branch: a read-only attach
+    // must also exit 130/143 cleanly on Ctrl-C/SIGTERM.
+    process.once("SIGINT", onSigint);
+    process.once("SIGTERM", onSigterm);
     if (interactive) {
       if (raw) process.stdin.setRawMode(true);
       process.stdin.resume();
@@ -849,12 +859,14 @@ export async function attachStream(socketPath, target, { interactive = false, tt
         // On detach the main process must not see an EOF: it keeps running.
         if (!detached) await sendInput(null);
       })().catch(() => {});
-      process.once("SIGINT", onSigint);
-      process.once("SIGTERM", onSigterm);
     }
     for await (const line of lines) {
       if (!line) continue;
       const frame = JSON.parse(line);
+      // A container started detached (-dit) has the default PTY size;
+      // adopt the client terminal size immediately instead of waiting
+      // for the first SIGWINCH after the attach handshake.
+      if (frame.attached && tty && process.stdout.isTTY) onResize();
       if (frame.error) {
         const err = new Error(frame.error);
         if (typeof frame.exitCode === "number") err.exitCode = frame.exitCode;

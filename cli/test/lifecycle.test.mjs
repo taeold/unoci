@@ -93,6 +93,27 @@ it("streams interactive exec with a tty", () => {
   }
 });
 
+// -t alone shows PTY output but must not forward stdin: bytes piped
+// into the client never reach the guest. The guest reads stdin through
+// a self-terminating `timeout 2 cat` (with -t alone the daemon sends no
+// EOF key, so a bare cat/sh would wait forever); if the client leaked
+// its input, the marker would be echoed by cat before the timeout.
+it("does not forward stdin for exec -t without -i", () => {
+  const name = "exec-t-" + randomUUID();
+  try {
+    const started = cli("run", "-d", "--name", name, "alpine:3.21", "sleep", "120");
+    assert.equal(started.status, 0, started.stderr);
+    const res = spawnSync(process.execPath, [bin, "exec", "-t", name, "sh", "-c", "timeout 2 cat; echo CAT_DONE"], {
+      input: "STDIN_LEAKED\n", encoding: "utf8", timeout: 30000,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /CAT_DONE/);
+    assert.doesNotMatch(res.stdout, /STDIN_LEAKED/);
+  } finally {
+    cli("rm", "-f", name);
+  }
+});
+
 // A command that does not exist fails inside the guest; the streaming client
 // must surface that as exit 127 (command not found), not as a generic error.
 it("returns 127 when interactive exec names a missing command", () => {
@@ -119,13 +140,53 @@ it("exits 130 on SIGINT during attach and leaves the container running", async (
     const started = cli("run", "-dit", "--name", name, "alpine:3.21", "sh");
     assert.equal(started.status, 0, started.stderr);
     const child = spawn(process.execPath, [bin, "attach", "-i", name], { stdio: ["pipe", "pipe", "pipe"] });
-    child.stdout.resume();
+    let sawOutput = false;
+    child.stdout.on("data", () => { sawOutput = true; });
     child.stderr.resume();
-    // Give the client a moment to connect, then interrupt it like Ctrl-C.
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    // Best-effort readiness: first forwarded output proves the signal
+    // handlers are registered (installed before the frame loop).
+    // Bounded wait at the previous fixed-sleep budget, then interrupt
+    // anyway; in practice the -dit shell's prompt precedes the attach
+    // and is not replayed, so this usually waits out the bound.
+    const deadline = Date.now() + 1500;
+    while (!sawOutput && child.exitCode === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
     child.kill("SIGINT");
     const code = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("attach client did not exit after SIGINT")), 10000);
+      child.once("exit", (c) => { clearTimeout(timer); resolve(c); });
+    });
+    assert.equal(code, 130);
+    // The container itself was not stopped by detaching the client.
+    const after = cli("exec", name, "echo", "STILL_OK");
+    assert.equal(after.status, 0, after.stderr);
+    assert.equal(after.stdout.trim(), "STILL_OK");
+  } finally {
+    cli("rm", "-f", name);
+  }
+});
+
+// Same as the -i SIGINT test above, but a read-only attach (no -i) must
+// also turn SIGINT into a clean client exit 130 instead of dying by the
+// default disposition.
+it("exits 130 on SIGINT during a read-only attach", async () => {
+  const name = "attach-int-ro-" + randomUUID();
+  try {
+    const started = cli("run", "-dit", "--name", name, "alpine:3.21", "sh");
+    assert.equal(started.status, 0, started.stderr);
+    const child = spawn(process.execPath, [bin, "attach", name], { stdio: ["pipe", "pipe", "pipe"] });
+    let sawOutput = false;
+    child.stdout.on("data", () => { sawOutput = true; });
+    child.stderr.resume();
+    // Same bounded readiness poll as the -i variant above.
+    const deadline = Date.now() + 1500;
+    while (!sawOutput && child.exitCode === null && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    child.kill("SIGINT");
+    const code = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("read-only attach client did not exit after SIGINT")), 10000);
       child.once("exit", (c) => { clearTimeout(timer); resolve(c); });
     });
     assert.equal(code, 130);

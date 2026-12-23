@@ -34,12 +34,12 @@ npx @unoci/cli compose exec db psql -U postgres -c "SELECT version();"
 npx @unoci/cli compose exec -it web sh
 npx @unoci/cli compose attach -it web
 npx @unoci/cli compose logs -f db
+npx @unoci/cli compose down -v
+```
 
 `compose attach` connects to the service's main process, so that process must read
 stdin (for example a shell started as the service command). For a shell inside a
 service that runs something else, use `compose exec -it` instead.
-npx @unoci/cli compose down -v
-```
 
 ### Supported features
 
