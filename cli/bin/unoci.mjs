@@ -2,7 +2,7 @@
 import YAML from "yaml";
 import { parseCli, UsageError } from "../src/cli-args.mjs";
 import { colorServiceName, err as errFmt, formatDuration, formatStatus, logError, logInfo, out as outFmt, printTable, withSpinner } from "../src/fmt.mjs";
-import { startManaged, detach, supervise, lifecycle, removeProjectRuns } from "../src/container-daemon.mjs";
+import { attachStream, detach, lifecycle, removeProjectRuns, startManaged, streamExec, supervise } from "../src/container-daemon.mjs";
 import { composeRunPlan, resolveComposeConfig } from "../src/compose.mjs";
 import { runInProject } from "../src/ipc.mjs";
 import { spawn } from "node:child_process";
@@ -52,6 +52,7 @@ Usage:
   unoci compose [options] config [--services | --volumes | --format json]
   unoci compose [options] logs [-f] [service...]
   unoci compose [options] exec [-i|-T] [-u user] [-w dir] [-e K=V] [--env-file file] <service> <cmd...>
+  unoci compose [options] attach [-it] <service>   (Ctrl-P Ctrl-Q detaches; the service keeps running)
   unoci compose [options] run [-d] [--name name] [--rm] [--no-deps] [-T] [-P | -p port] <service> [command...]
   unoci ps [-a] [-q]
   unoci port <container> [private_port[/proto]]
@@ -59,6 +60,7 @@ Usage:
   unoci inspect [-f format] <container...>
   unoci cp <container:src> <dst> | <src> <container:dst>
   unoci logs [-f] [--tail N] <container>
+  unoci attach [-it] <container>   (Ctrl-P Ctrl-Q detaches; the container keeps running)
   unoci exec [-i] [-e K=V] [--env-file file] [-w dir] [-u user] <container> <command...>
   unoci stop [-t seconds] <container...>
   unoci kill [-s signal] <container...>
@@ -146,8 +148,15 @@ async function cmdRun({ image, opts }) {
     console.log(id);
     return;
   }
+  // The guest PTY starts at the size of this terminal. Without a TTY the
+  // guest keeps its 80x24 default; a later window resize is forwarded via
+  // SIGWINCH below (locally for ephemeral runs, over IPC for managed ones).
+  const termSize = opts.tty && process.stdout.isTTY && process.stdout.columns > 0 && process.stdout.rows > 0
+    ? { cols: process.stdout.columns, rows: process.stdout.rows }
+    : {};
   const runOpts = {
     ...opts,
+    ...termSize,
     onLog: logInfo,
     onStdout: buf => process.stdout.write(buf),
     onStderr: buf => process.stderr.write(buf),
@@ -157,9 +166,21 @@ async function cmdRun({ image, opts }) {
   let writer = null;
   let stop;
   let finished;
+  // Forwarding a terminal resize needs the guest PTY -- locally for an
+  // ephemeral run, through the container socket for a managed one.
+  let onResize = () => {};
   if (opts.rm && !opts.name && !opts.project) {
     const ctr = await Container.run(image, { ...runOpts, waitForPorts: false });
-    if (opts.interactive && ctr._proc?.stdin) writer = ctr._proc.stdin.getWriter();
+    if (opts.interactive && (ctr._proc?.stdin || opts.tty)) {
+      writer = { write: chunk => ctr.writeStdin(chunk), close: () => ctr.closeStdin() };
+    }
+    if (opts.tty) {
+      onResize = () => {
+        if (process.stdout.columns > 0 && process.stdout.rows > 0) {
+          ctr._proc?.resize(process.stdout.columns, process.stdout.rows);
+        }
+      };
+    }
     stop = () => {
       if (ctr.exitCode == null) ctr._proc?.kill("SIGTERM");
     };
@@ -175,19 +196,31 @@ async function cmdRun({ image, opts }) {
     writer = run.writer;
     stop = () => void run.stop();
     finished = run.finished;
+    if (opts.tty) {
+      const sockPath = path.join(run.dir, "ctl.sock");
+      onResize = () => {
+        if (process.stdout.columns > 0 && process.stdout.rows > 0) {
+          ipcRequest(sockPath, "POST", "/resize", {
+            id: run.id, cols: process.stdout.columns, rows: process.stdout.rows,
+          }, 0).catch(() => {});
+        }
+      };
+    }
   }
 
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
+  if (opts.tty && process.stdin.isTTY) process.on("SIGWINCH", onResize);
   if (writer) {
     if (opts.tty && process.stdin.isTTY) process.stdin.setRawMode(true);
     process.stdin.resume();
-    process.stdin.on("data", chunk => writer.write(chunk).catch(() => {}));
-    process.stdin.on("end", () => writer.close().catch(() => {}));
+    process.stdin.on("data", chunk => Promise.resolve(writer.write(chunk)).catch(() => {}));
+    process.stdin.on("end", () => Promise.resolve(writer.close()).catch(() => {}));
   }
   try {
     process.exitCode = await finished;
   } finally {
+    process.off("SIGWINCH", onResize);
     process.off("SIGINT", stop);
     process.off("SIGTERM", stop);
     if (writer) process.stdin.pause();
@@ -405,6 +438,15 @@ async function cmdCompose(parsed) {
       throw new Error(`Compose project "${projectName}" is not running. Start it with \`unoci compose up -d\`.`);
     }
     const mergedEnv = { ...loadDockerEnvFiles(envFiles), ...env };
+    if (parsed.tty || (interactive && process.stdin.isTTY)) {
+      // Only -i (or -T, which implies interactive without a TTY) forwards
+      // stdin. With -t alone the client shows PTY output but sends no
+      // input, exactly like `run -t` and like Docker exec.
+      await streamExec(active.sockPath, {
+        service, cmd, user, cwd, env: mergedEnv,
+      }, { interactive, tty: parsed.tty });
+      return;
+    }
     let stdinB64;
     if (interactive && !process.stdin.isTTY) {
       const chunks = [];
@@ -424,6 +466,17 @@ async function cmdCompose(parsed) {
     if (res.body.stdout) process.stdout.write(res.body.stdout);
     if (res.body.stderr) process.stderr.write(res.body.stderr);
     process.exit(res.body.exitCode ?? 0);
+  }
+
+  if (sub === "attach") {
+    const active = await getActiveDaemonStatus(projectName);
+    if (!active) {
+      throw new Error(`Compose project "${projectName}" is not running. Start it with \`unoci compose up -d\`.`);
+    }
+    await attachStream(active.sockPath, { service: parsed.service }, {
+      interactive: parsed.interactive, tty: parsed.tty,
+    });
+    return;
   }
 
   function launchProject(services) {

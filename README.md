@@ -19,6 +19,11 @@ npx @unoci/cli run -p 6379:6379 redis:7-alpine
 npx @unoci/cli run -p 8080:80 -v ./index.html:/usr/share/nginx/html/index.html:ro nginx:alpine
 npx @unoci/cli run -p 5432:5432 -e POSTGRES_PASSWORD=postgres -v pgdata:/var/lib/postgresql/data postgres:17-alpine
 npx @unoci/cli run --rm -it alpine:3.21 sh
+
+# Attach to a running container's stdin/stdout (start it with -i, add -t for a PTY).
+# Ctrl-P Ctrl-Q detaches (the container keeps running); Ctrl-C interrupts the guest
+# process; type `exit` in a guest shell to stop it. Without a TTY, Ctrl-C ends the client.
+npx @unoci/cli attach -it my-container
 ```
 
 ```bash
@@ -26,17 +31,23 @@ npx @unoci/cli run --rm -it alpine:3.21 sh
 npx @unoci/cli compose up --wait
 npx @unoci/cli compose ps
 npx @unoci/cli compose exec db psql -U postgres -c "SELECT version();"
+npx @unoci/cli compose exec -it web sh
+npx @unoci/cli compose attach -it web
 npx @unoci/cli compose logs -f db
 npx @unoci/cli compose down -v
 ```
+
+`compose attach` connects to the service's main process, so that process must read
+stdin (for example a shell started as the service command). For a shell inside a
+service that runs something else, use `compose exec -it` instead.
 
 ### Supported features
 
 | Area | Supported |
 | --- | --- |
-| **Containers** | `run`, `ps`, `logs`, `exec`, `port`, `wait`, `inspect`, `cp`, `stop`, `kill`, `rm` |
+| **Containers** | `run`, `ps`, `logs`, `exec`, `attach`, `port`, `wait`, `inspect`, `cp`, `stop`, `kill`, `rm` |
 | **Images & volumes** | `pull`, `images`, `rmi`, `volume ls`, `volume rm` |
-| **Compose** | `up` (`-d`, `--wait`), `down` (`-v`), `ps`, `logs`, `exec`, `run`, `restart`, `stop`, `kill`, `port`, `config` |
+| **Compose** | `up` (`-d`, `--wait`), `down` (`-v`), `ps`, `logs`, `exec`, `attach`, `run`, `restart`, `stop`, `kill`, `port`, `config` |
 | **Compose files** | Parent-directory discovery, `compose.override.yaml`, repeatable `-f` / `--env-file` / `--profile`, YAML merge keys, `.env` interpolation |
 | **Networking** | Fixed & ephemeral host ports (`-p`), `--add-host`, `--hostname`, container-to-container service DNS |
 | **Storage** | Live directory bind mounts (`rw` / `:ro`), single-file mounts, persistent named `ext4` volumes, `--mount`, `tmpfs` |
