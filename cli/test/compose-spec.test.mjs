@@ -12,6 +12,8 @@ import {
   parseVolumeSpec,
   resolveComposeConfig,
 } from "../src/index.mjs";
+import { parseCli } from "../src/cli-args.mjs";
+import { composeRunPlan } from "../src/compose.mjs";
 
 const CLI_BIN = fileURLToPath(new URL("../bin/unoci.mjs", import.meta.url));
 
@@ -270,4 +272,20 @@ it("loads COMPOSE_FILE before discovery and lets explicit env files replace .env
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+describe("composeRunPlan network forwarding", () => {
+  it("forwards per-run and global --net into plan opts for the daemon", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compose-run-plan-"));
+    const file = path.join(dir, "compose.yaml");
+    fs.writeFileSync(file, "services:\n  app:\n    image: alpine:3.21\n");
+    try {
+      assert.equal(composeRunPlan(parseCli(["compose", "-p", "t", "-f", file, "run", "--net=none", "app"], {})).opts.net, "none");
+      assert.equal(composeRunPlan(parseCli(["compose", "-p", "t", "-f", file, "run", "--net=host", "app"], {})).opts.net, "host");
+      assert.equal(composeRunPlan(parseCli(["compose", "--net=none", "-p", "t", "-f", file, "run", "app"], {})).opts.net, "none");
+      assert.equal(composeRunPlan(parseCli(["compose", "-p", "t", "-f", file, "run", "app"], {})).opts.net, undefined);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

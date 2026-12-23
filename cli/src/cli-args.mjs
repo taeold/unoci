@@ -102,24 +102,6 @@ function environment(pairs = [], hostEnv) {
   return env;
 }
 
-// Support Docker-style bare "--net" (meaning --net=host): parseArgs string
-// options always demand a value, and the next token is usually the image.
-// Only tokens before the first positional are rewritten, so guest
-// arguments after the image stay untouched. A following "host"/"none" is
-// kept as the value; anything else turns the bare flag into --net=host.
-function normalizeBareNet(args, spec) {
-  const { tokens } = parseArgs({ args, options: { help: flag("h"), ...spec }, strict: false, tokens: true });
-  const firstPos = tokens.find(t => t.kind === "positional");
-  const limit = firstPos ? firstPos.index : args.length;
-  const out = [...args];
-  for (let i = 0; i < limit; i++) {
-    if (out[i] !== "--net") continue;
-    const next = out[i + 1];
-    if (next !== "host" && next !== "none") out[i] = "--net=host";
-  }
-  return out;
-}
-
 // --net selects guest networking: "host" gives the container outbound
 // connectivity through the host (unkernel directBackend), "none" gives it
 // none. Anything else is a typo the user should hear about immediately.
@@ -161,7 +143,7 @@ function containerOptions(v, cmd, hostEnv) {
 }
 
 function parseRun(args, hostEnv) {
-  const { values, rest: [image, ...cmd] } = optionsFor(normalizeBareNet(args, runOptions), runOptions, true);
+  const { values, rest: [image, ...cmd] } = optionsFor(args, runOptions, true);
   if (values.help) return { command: "help" };
   if (!image) throw new UsageError("Usage: unoci run [options] <image> [command...]");
   const opts = containerOptions(values, cmd, hostEnv);
@@ -230,15 +212,12 @@ function parseLifecycle(command, args, hostEnv) {
 }
 
 function parseCompose(args, hostEnv) {
-  const { values: global, rest: [sub = "up", ...tail] } = optionsFor(normalizeBareNet(args, composeOptions), composeOptions, true);
+  const { values: global, rest: [sub = "up", ...tail] } = optionsFor(args, composeOptions, true);
   if (global.help) return { command: "help" };
   if (sub === "__daemon") return { command: "daemon", payload: JSON.parse(tail[0]) };
   if (!Object.hasOwn(subcommands, sub)) throw new UsageError(`Unknown compose command: ${sub}`);
 
-  // The run subcommand has its own option scope (including --net), so bare
-  // --net normalization must run there too, not only on the globals above.
-  const subTail = sub === "run" ? normalizeBareNet(tail, subcommands.run) : tail;
-  const { values: v, rest } = optionsFor(subTail, subcommands[sub], sub === "exec" || sub === "run");
+  const { values: v, rest } = optionsFor(tail, subcommands[sub], sub === "exec" || sub === "run");
   if (v.help) return { command: "help" };
   const globalOpts = {
     file: global.file?.length ? (global.file.length === 1 ? global.file[0] : global.file) : undefined,
@@ -313,9 +292,10 @@ function parseCompose(args, hostEnv) {
       if (!service || service.startsWith("-")) throw new UsageError("Usage: unoci compose run [options] SERVICE [COMMAND...]");
       if (v["service-ports"] && v.publish) throw new UsageError("--service-ports and --publish conflict");
       const opts = containerOptions(v, cmd, hostEnv);
-      // One-off containers join the project network created by 'compose up',
-      // whose nameservers come from the global --dns there. A per-run --dns
-      // would be ignored by that backend, so reject it with a pointer.
+      // One-off containers join the project network created by 'compose up'
+      // (unless --net=none), whose nameservers come from the global --dns
+      // there. A per-run --dns would be ignored by that backend, so reject
+      // it with a pointer.
       if (opts.dns.length) {
         throw new UsageError("--dns belongs on 'compose up', not on 'compose run': one-offs use the project network");
       }

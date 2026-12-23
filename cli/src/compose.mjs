@@ -611,6 +611,9 @@ export function composeRunPlan({ globalOpts, service, opts, noDeps, servicePorts
       user: opts.user ?? config.user, workdir: opts.workdir ?? config.workdir,
       entrypoint: opts.entrypoint ?? config.entrypoint,
       cmd: opts.cmd ?? (opts.entrypoint === undefined ? config.cmd : []),
+      // Per-run --net wins; the compose-global --net is the fallback.
+      // Without this the daemon /run handler could never see either.
+      net: opts.net ?? globalOpts.net,
       ports: servicePorts ? config.ports : opts.ports,
       volumes: [...config.volumes, ...opts.volumes.map(v => parseVolumeSpec(v) ?? v)],
     },
@@ -730,11 +733,11 @@ export class ComposeStack {
     const existing = opts.existing ?? new Map();
 
     // A network (eth0, gateway, DNS, outbound connectivity) is enabled
-    // when the user asks for it (--net=host, also bare --net) or when 2+
+    // when the user asks for it (--net=host) or when 2+
     // services exist so service names resolve. A single service without
     // --net stays network-less, and --net=none (network: false
     // programmatically) always opts out.
-    const enableServiceNet = opts.network !== false &&
+    const enableServiceNet = opts.network !== false && opts.net !== "none" &&
       (opts.network instanceof ComposeNetwork || opts.net === "host" ||
         allServiceNames.length > 1 || Object.keys(servicesObj).length > 1);
     // --dns only works through a backend doing the lookups. Fail here,

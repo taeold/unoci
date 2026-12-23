@@ -62,7 +62,7 @@ it("retains logs after natural exit and releases names after failed starts", () 
 });
 
 // Networking is opt-in: a single-service compose project stays
-// network-less until --net (bare = host) activates it. --dns without a
+// network-less until --net=host activates it. --dns without a
 // network is rejected instead of being silently ignored.
 it("keeps a single-service compose project network-less unless --net is given", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compose-net-"));
@@ -84,7 +84,7 @@ it("keeps a single-service compose project network-less unless --net is given", 
     const dnsOnly = cli("compose", "--dns=1.1.1.1", "-p", name, "-f", file, "up", "-d");
     assert.notEqual(dnsOnly.status, 0);
     assert.match(dnsOnly.stderr + dnsOnly.stdout, /--dns needs a network/);
-    const upNet = cli("compose", "--net", "-p", name, "-f", file, "up", "-d");
+    const upNet = cli("compose", "--net=host", "-p", name, "-f", file, "up", "-d");
     assert.equal(upNet.status, 0, upNet.stderr);
     const nets2 = compose("exec", "solo", "sh", "-c", "ls /sys/class/net");
     assert.equal(nets2.status, 0, nets2.stderr);
@@ -118,11 +118,11 @@ it("honours --net=host and --net=none for standalone runs", () => {
 });
 
 // --dns points guest lookups at an explicit nameserver instead of the host
-// resolver, for standalone runs (bare --net = host) and compose alike.
+// resolver, for standalone runs (--net=host) and compose alike.
 it("resolves through an explicit --dns server in run and compose", () => {
   const name = "dns-" + randomUUID();
   try {
-    const started = cli("run", "-d", "--net", "--dns=1.1.1.1", "--name", name, "alpine:3.21", "sleep", "120");
+    const started = cli("run", "-d", "--net=host", "--dns=1.1.1.1", "--name", name, "alpine:3.21", "sleep", "120");
     assert.equal(started.status, 0, started.stderr);
     const fetched = cli("exec", name, "wget", "-qO-", "-T", "10", "http://example.com");
     assert.equal(fetched.status, 0, fetched.stderr);
@@ -139,7 +139,7 @@ it("resolves through an explicit --dns server in run and compose", () => {
     command: ["sleep", "120"]
 `);
   try {
-    const up = cli("compose", "--net", "--dns=1.1.1.1", "-p", project, "-f", file, "up", "-d");
+    const up = cli("compose", "--net=host", "--dns=1.1.1.1", "-p", project, "-f", file, "up", "-d");
     assert.equal(up.status, 0, up.stderr);
     const fetched = cli("compose", "-p", project, "-f", file, "exec", "solo", "wget", "-qO-", "-T", "10", "http://example.com");
     assert.equal(fetched.status, 0, fetched.stderr);
@@ -150,9 +150,9 @@ it("resolves through an explicit --dns server in run and compose", () => {
   }
 });
 
-// Bare --net in the compose run subcommand scope means host networking,
+// --net=host in the compose run subcommand scope means host networking,
 // like everywhere else; the one-off still joins the project network.
-it("accepts bare --net on compose run", () => {
+it("accepts --net=host on compose run", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compose-run-net-"));
   const file = path.join(dir, "compose.yaml");
   const name = "crn-" + randomUUID();
@@ -163,12 +163,71 @@ it("accepts bare --net on compose run", () => {
     command: ["sleep", "120"]
 `);
   try {
-    const run = compose("run", "--no-deps", "--net", "-d", "--name", name, "app");
+    const run = compose("run", "--no-deps", "--net=host", "-d", "--name", name, "app");
     assert.equal(run.status, 0, run.stderr);
     assert.equal(cli("exec", name, "echo", "ready").stdout.trim(), "ready");
   } finally {
     compose("down", "-v");
     cli("rm", "-f", name);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --net=none on compose run is honored on the daemon path too: against
+// a running project (which has a network), the one-off stays
+// network-less, while a plain run joins the project network.
+it("honours --net=none on compose run against a running project", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "compose-run-none-daemon-"));
+  const file = path.join(dir, "compose.yaml");
+  const name = "crn-none-" + randomUUID();
+  const compose = (...args) => cli("compose", "-p", name, "-f", file, ...args);
+  fs.writeFileSync(file, `services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "120"]
+    depends_on: [db]
+  db:
+    image: alpine:3.21
+    command: ["sleep", "120"]
+`);
+  try {
+    const up = compose("up", "-d");
+    assert.equal(up.status, 0, up.stderr);
+    // Stop the dependency: the --net=none run must still ensure it
+    // (skipping oneOffNetwork must not skip dependency startup).
+    const stopped = compose("stop", "db");
+    assert.equal(stopped.status, 0, stopped.stderr);
+    const none = compose("run", "--net=none", "-d", "--name", `${name}-none`, "app", "sh", "-c", "sleep 120");
+    assert.equal(none.status, 0, none.stderr);
+    const dbBack = compose("exec", "db", "echo", "DB_OK");
+    assert.equal(dbBack.status, 0, dbBack.stderr);
+    assert.match(dbBack.stdout, /DB_OK/);
+    const noneNets = cli("exec", `${name}-none`, "sh", "-c", "ls /sys/class/net");
+    assert.equal(noneNets.status, 0, noneNets.stderr);
+    assert.doesNotMatch(noneNets.stdout, /eth0/);
+    const plain = compose("run", "-d", "--name", `${name}-plain`, "app", "sh", "-c", "sleep 120");
+    assert.equal(plain.status, 0, plain.stderr);
+    const plainNets = cli("exec", `${name}-plain`, "sh", "-c", "ls /sys/class/net");
+    assert.equal(plainNets.status, 0, plainNets.stderr);
+    assert.match(plainNets.stdout, /eth0/);
+    // Explicit --net=host means direct host networking here too (like
+    // `unoci run --net=host`): internet works, but project service
+    // DNS does not (unlike the plain run above).
+    const host = compose("run", "--net=host", "-d", "--name", `${name}-host`, "app", "sh", "-c", "sleep 120");
+    assert.equal(host.status, 0, host.stderr);
+    const fetched = cli("exec", `${name}-host`, "wget", "-qO-", "-T", "10", "http://example.com");
+    assert.equal(fetched.status, 0, fetched.stderr);
+    assert.match(fetched.stdout, /Example Domain/);
+    const hostDns = cli("exec", `${name}-host`, "getent", "hosts", "db");
+    assert.notEqual(hostDns.status, 0);
+    const plainDns = cli("exec", `${name}-plain`, "getent", "hosts", "db");
+    assert.equal(plainDns.status, 0, plainDns.stderr);
+    assert.match(plainDns.stdout, /db/);
+  } finally {
+    compose("down", "-v");
+    cli("rm", "-f", `${name}-none`);
+    cli("rm", "-f", `${name}-plain`);
+    cli("rm", "-f", `${name}-host`);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
